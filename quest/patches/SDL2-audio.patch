@@ -1,0 +1,434 @@
+diff --git a/src/audio/SDL_audio.c b/src/audio/SDL_audio.c
+index 1ab847a..0b70ecc 100644
+--- a/src/audio/SDL_audio.c
++++ b/src/audio/SDL_audio.c
+@@ -93,12 +93,12 @@ static const AudioBootStrap *const bootstrap[] = {
+ #ifdef SDL_AUDIO_DRIVER_FUSIONSOUND
+     &FUSIONSOUND_bootstrap,
+ #endif
+-#ifdef SDL_AUDIO_DRIVER_OPENSLES
+-    &openslES_bootstrap,
+-#endif
+ #ifdef SDL_AUDIO_DRIVER_AAUDIO
+     &aaudio_bootstrap,
+ #endif
++#ifdef SDL_AUDIO_DRIVER_OPENSLES
++    &openslES_bootstrap,
++#endif
+ #ifdef SDL_AUDIO_DRIVER_ANDROID
+     &ANDROIDAUDIO_bootstrap,
+ #endif
+diff --git a/src/audio/aaudio/SDL_aaudio.c b/src/audio/aaudio/SDL_aaudio.c
+index 93bcaf3..6e5b8de 100644
+--- a/src/audio/aaudio/SDL_aaudio.c
++++ b/src/audio/aaudio/SDL_aaudio.c
+@@ -24,6 +24,7 @@
+ 
+ #include "SDL_audio.h"
+ #include "SDL_loadso.h"
++#include "SDL_timer.h"
+ #include "../SDL_audio_c.h"
+ #include "../../core/android/SDL_android.h"
+ #include "SDL_aaudio.h"
+@@ -70,6 +71,94 @@ void aaudio_errorCallback(AAudioStream *stream, void *userData, aaudio_result_t
+ 
+ #define LIB_AAUDIO_SO "libaaudio.so"
+ 
++/* ---- Diablo VR ----------------------------------------------------------
++ * Playback for the headset: every buffer is written whole (upstream gives a
++ * write 1 ms and drops the rest), the stream is a plain stereo one that the
++ * system must not spatialize, a stream that breaks or stops taking sound is
++ * opened again, and what happens is kept in vr_audio.txt in the game's folder
++ * (logcat forgets it within minutes). */
++#include <android/log.h>
++#include <dlfcn.h>
++#include <stdio.h>
++#include <time.h>
++
++#define DVR_BUFFER_FRAMES 6144 /* 128 ms at 48 kHz */
++
++static SDL_mutex *dvrLock = NULL; /* the stream pointer, between the audio thread and pause/resume */
++static SDL_atomic_t dvrPaused;
++static SDL_atomic_t dvrTestFail;
++
++/* Test aid: the next write counts as failed. */
++void DiabloVrAudioTestFail(void)
++{
++    SDL_AtomicSet(&dvrTestFail, 1);
++}
++
++void DiabloVrAudioLog(const char *text)
++{
++    static SDL_bool started = SDL_FALSE;
++    const char *folder = SDL_AndroidGetExternalStoragePath();
++    char path[512], stamp[32];
++    time_t now = time(NULL);
++    struct tm local;
++    FILE *f;
++    __android_log_write(ANDROID_LOG_INFO, "DiabloVRAudio", text);
++    if (folder == NULL) {
++        return;
++    }
++    SDL_snprintf(path, sizeof(path), "%s/vr_audio.txt", folder);
++    f = fopen(path, "a");
++    if (f != NULL && !started && ftell(f) > 256 * 1024) {
++        fclose(f);
++        f = fopen(path, "w");
++    }
++    started = SDL_TRUE;
++    if (f == NULL) {
++        return;
++    }
++    localtime_r(&now, &local);
++    strftime(stamp, sizeof(stamp), "%d/%m %H:%M:%S", &local);
++    fprintf(f, "%s %s\n", stamp, text);
++    fclose(f);
++}
++
++/* One line on the state of the output, for the once-a-minute report. */
++void DiabloVrAudioState(char *text, size_t size)
++{
++    struct SDL_PrivateAudioData *private = audioDevice != NULL ? audioDevice->hidden : NULL;
++    text[0] = 0;
++    if (private == NULL || private->stream == NULL) {
++        return;
++    }
++    SDL_snprintf(text, size, "AAudio %s, underruns %d, waiting %d of %d frames",
++                 ctx.AAudio_convertStreamStateToText(ctx.AAudioStream_getState(private->stream)),
++                 (int)ctx.AAudioStream_getXRunCount(private->stream),
++                 (int)(ctx.AAudioStream_getFramesWritten(private->stream) - ctx.AAudioStream_getFramesRead(private->stream)),
++                 (int)ctx.AAudioStream_getBufferSizeInFrames(private->stream));
++}
++
++static void dvrSetUpPlayback(AAudioStreamBuilder *builder)
++{
++    typedef void (*SetInt)(AAudioStreamBuilder *, int32_t);
++    typedef void (*SetBool)(AAudioStreamBuilder *, bool);
++    /* API 32 */
++    SetInt spatialization = (SetInt)dlsym(RTLD_DEFAULT, "AAudioStreamBuilder_setSpatializationBehavior");
++    SetBool isSpatialized = (SetBool)dlsym(RTLD_DEFAULT, "AAudioStreamBuilder_setIsContentSpatialized");
++    if (spatialization == NULL && ctx.handle != NULL) {
++        spatialization = (SetInt)SDL_LoadFunction(ctx.handle, "AAudioStreamBuilder_setSpatializationBehavior");
++        isSpatialized = (SetBool)SDL_LoadFunction(ctx.handle, "AAudioStreamBuilder_setIsContentSpatialized");
++    }
++    ctx.AAudioStreamBuilder_setUsage(builder, AAUDIO_USAGE_GAME);
++    ctx.AAudioStreamBuilder_setContentType(builder, AAUDIO_CONTENT_TYPE_MUSIC);
++    ctx.AAudioStreamBuilder_setBufferCapacityInFrames(builder, DVR_BUFFER_FRAMES);
++    if (spatialization != NULL) {
++        spatialization(builder, 2 /* AAUDIO_SPATIALIZATION_BEHAVIOR_NEVER */);
++    }
++    if (isSpatialized != NULL) {
++        isSpatialized(builder, true);
++    }
++}
++
+ static int aaudio_OpenDevice(_THIS, const char *devname)
+ {
+     struct SDL_PrivateAudioData *private;
+@@ -116,6 +205,13 @@ static int aaudio_OpenDevice(_THIS, const char *devname)
+     }
+ 
+     ctx.AAudioStreamBuilder_setErrorCallback(ctx.builder, aaudio_errorCallback, private);
++    if (!iscapture) {
++        if (dvrLock == NULL) {
++            dvrLock = SDL_CreateMutex();
++        }
++        SDL_AtomicSet(&dvrPaused, 0);
++        dvrSetUpPlayback(ctx.builder);
++    }
+ 
+     LOGI("AAudio Try to open %u hz %u bit chan %u %s samples %u",
+          this->spec.freq, SDL_AUDIO_BITSIZE(this->spec.format),
+@@ -162,6 +258,14 @@ static int aaudio_OpenDevice(_THIS, const char *devname)
+         return SDL_SetError("%s : %s", __func__, ctx.AAudio_convertResultToText(res));
+     }
+ 
++    if (!iscapture) {
++        char line[200];
++        ctx.AAudioStream_setBufferSizeInFrames(private->stream, DVR_BUFFER_FRAMES);
++        SDL_snprintf(line, sizeof(line), "opened: AAudio %d Hz, %d channels, format 0x%x, blocks of %d, buffer %d frames",
++                     this->spec.freq, this->spec.channels, this->spec.format, this->spec.samples,
++                     (int)ctx.AAudioStream_getBufferSizeInFrames(private->stream));
++        DiabloVrAudioLog(line);
++    }
+     LOGI("SDL AAudioStream_requestStart OK");
+     return 0;
+ }
+@@ -238,6 +342,9 @@ static int RebuildAAudioStream(SDL_AudioDevice *device)
+     }
+ 
+     ctx.AAudioStreamBuilder_setErrorCallback(ctx.builder, aaudio_errorCallback, hidden);
++    if (!iscapture) {
++        dvrSetUpPlayback(ctx.builder);
++    }
+ 
+     LOGI("AAudio Try to reopen %u hz %u bit chan %u %s samples %u",
+          device->spec.freq, SDL_AUDIO_BITSIZE(device->spec.format),
+@@ -296,32 +403,72 @@ static int RecoverAAudioDevice(SDL_AudioDevice *device)
+ }
+ 
+ 
+-static void aaudio_PlayDevice(_THIS)
++/* Opens the stream again, on the audio thread. */
++static SDL_bool dvrReopen(_THIS, const char *why)
+ {
+     struct SDL_PrivateAudioData *private = this->hidden;
+-    aaudio_result_t res;
+-    int64_t timeoutNanoseconds = 1 * 1000 * 1000; /* 8 ms */
+-    res = ctx.AAudioStream_write(private->stream, private->mixbuf, private->mixlen / private->frame_size, timeoutNanoseconds);
+-    if (res < 0) {
+-        LOGI("%s : %s", __func__, ctx.AAudio_convertResultToText(res));
+-        if (RecoverAAudioDevice(this) < 0) {
+-            return;  /* oh well, we went down hard. */
+-        }
++    SDL_bool ok;
++    char line[200];
++    SDL_LockMutex(dvrLock);
++    if (private->stream != NULL) {
++        ok = RecoverAAudioDevice(this) == 0;
+     } else {
+-        LOGI("SDL AAudio play: %d frames, wanted:%d frames", (int)res, private->mixlen / private->frame_size);
++        ok = RebuildAAudioStream(this) == 0;
+     }
++    if (ok) {
++        ctx.AAudioStream_setBufferSizeInFrames(private->stream, DVR_BUFFER_FRAMES);
++        if (SDL_AtomicGet(&dvrPaused)) {
++            ctx.AAudioStream_requestPause(private->stream);
++        }
++    }
++    SDL_UnlockMutex(dvrLock);
++    SDL_snprintf(line, sizeof(line), "reopened (%s): %s", why, ok ? "ok" : SDL_GetError());
++    DiabloVrAudioLog(line);
++    return ok;
++}
+ 
+-#if 0
+-    /* Log under-run count */
+-    {
+-        static int prev = 0;
+-        int32_t cnt = ctx.AAudioStream_getXRunCount(private->stream);
+-        if (cnt != prev) {
+-            SDL_Log("AAudio underrun: %d - total: %d", cnt - prev, cnt);
+-            prev = cnt;
++static void aaudio_PlayDevice(_THIS)
++{
++    struct SDL_PrivateAudioData *private = this->hidden;
++    const int total = private->mixlen / private->frame_size;
++    int done = 0;
++    Uint32 stuckSince = SDL_GetTicks();
++
++    while (done < total && !SDL_AtomicGet(&this->shutdown) && SDL_AtomicGet(&this->enabled)) {
++        aaudio_result_t res;
++        if (private->stream == NULL) {
++            if (!dvrReopen(this, "no stream")) {
++                SDL_Delay(500);
++                return;
++            }
++            stuckSince = SDL_GetTicks();
++        }
++        if (SDL_AtomicGet(&dvrPaused)) {
++            SDL_Delay(10);
++            stuckSince = SDL_GetTicks();
++            continue;
++        }
++        res = ctx.AAudioStream_write(private->stream, private->mixbuf + done * private->frame_size, total - done, 100 * 1000 * 1000);
++        if (SDL_AtomicCAS(&dvrTestFail, 1, 0)) {
++            res = AAUDIO_ERROR_DISCONNECTED;
++        }
++        if (res > 0) {
++            done += res;
++            stuckSince = SDL_GetTicks();
++        } else if (res < 0) {
++            if (!dvrReopen(this, ctx.AAudio_convertResultToText(res))) {
++                SDL_Delay(500);
++                return;
++            }
++            stuckSince = SDL_GetTicks();
++        } else if (SDL_GetTicks() - stuckSince > 1500) {
++            if (!dvrReopen(this, "it stopped taking sound")) {
++                SDL_Delay(500);
++                return;
++            }
++            stuckSince = SDL_GetTicks();
+         }
+     }
+-#endif
+ }
+ 
+ static int aaudio_CaptureFromDevice(_THIS, void *buffer, int buflen)
+@@ -434,6 +581,8 @@ void aaudio_PauseDevices(void)
+     struct SDL_PrivateAudioData *private;
+     if (audioDevice && audioDevice->hidden) {
+         SDL_LockMutex(audioDevice->mixer_lock);
++        SDL_LockMutex(dvrLock);
++        SDL_AtomicSet(&dvrPaused, 1);
+         private = (struct SDL_PrivateAudioData *)audioDevice->hidden;
+         if (private->stream) {
+             aaudio_result_t res = ctx.AAudioStream_requestPause(private->stream);
+@@ -444,6 +593,11 @@ void aaudio_PauseDevices(void)
+         }
+     }
+ 
++    if (audioDevice && audioDevice->hidden) {
++        SDL_UnlockMutex(dvrLock);
++        DiabloVrAudioLog("paused");
++    }
++
+     if (captureDevice && captureDevice->hidden) {
+         SDL_LockMutex(captureDevice->mixer_lock);
+         private = (struct SDL_PrivateAudioData *)captureDevice->hidden;
+@@ -464,6 +618,7 @@ void aaudio_ResumeDevices(void)
+     /* TODO: Handle multiple devices? */
+     struct SDL_PrivateAudioData *private;
+     if (audioDevice && audioDevice->hidden) {
++        SDL_LockMutex(dvrLock);
+         private = (struct SDL_PrivateAudioData *)audioDevice->hidden;
+         if (private->stream) {
+             aaudio_result_t res = ctx.AAudioStream_requestStart(private->stream);
+@@ -472,7 +627,10 @@ void aaudio_ResumeDevices(void)
+                 SDL_SetError("%s : %s", __func__, ctx.AAudio_convertResultToText(res));
+             }
+         }
++        SDL_AtomicSet(&dvrPaused, 0);
++        SDL_UnlockMutex(dvrLock);
+         SDL_UnlockMutex(audioDevice->mixer_lock);
++        DiabloVrAudioLog("resumed");
+     }
+ 
+     if (captureDevice && captureDevice->hidden) {
+@@ -488,38 +646,10 @@ void aaudio_ResumeDevices(void)
+     }
+ }
+ 
+-/*
+- We can sometimes get into a state where AAudioStream_write() will just block forever until we pause and unpause.
+- None of the standard state queries indicate any problem in my testing. And the error callback doesn't actually get called.
+- But, AAudioStream_getTimestamp() does return AAUDIO_ERROR_INVALID_STATE
+-*/
+ SDL_bool aaudio_DetectBrokenPlayState(void)
+ {
+-    AAudioStream *stream;
+-    struct SDL_PrivateAudioData *private;
+-    int64_t framePosition, timeNanoseconds;
+-    aaudio_result_t res;
+-
+-    if (!audioDevice || !audioDevice->hidden) {
+-        return SDL_FALSE;
+-    }
+-
+-    private = audioDevice->hidden;
+-    stream = private->stream;
+-    if (!stream) {
+-        return SDL_FALSE;
+-    }
+-
+-    res = ctx.AAudioStream_getTimestamp(stream, CLOCK_MONOTONIC, &framePosition, &timeNanoseconds);
+-    if (res == AAUDIO_ERROR_INVALID_STATE) {
+-        aaudio_stream_state_t currentState = ctx.AAudioStream_getState(stream);
+-        /* AAudioStream_getTimestamp() will also return AAUDIO_ERROR_INVALID_STATE while the stream is still initially starting. But we only care if it silently went invalid while playing. */
+-        if (currentState == AAUDIO_STREAM_STATE_STARTED) {
+-            LOGI("SDL aaudio_DetectBrokenPlayState: detected invalid audio device state: AAudioStream_getTimestamp result=%d, framePosition=%lld, timeNanoseconds=%lld, getState=%d", (int)res, (long long)framePosition, (long long)timeNanoseconds, (int)currentState);
+-            return SDL_TRUE;
+-        }
+-    }
+-
++    /* Diablo VR: aaudio_PlayDevice notices a stream that stopped taking sound
++     * and opens it again; a missing timestamp alone must not pause the music. */
+     return SDL_FALSE;
+ }
+ 
+diff --git a/src/audio/aaudio/SDL_aaudiofuncs.h b/src/audio/aaudio/SDL_aaudiofuncs.h
+index c2fff18..f8a3892 100644
+--- a/src/audio/aaudio/SDL_aaudiofuncs.h
++++ b/src/audio/aaudio/SDL_aaudiofuncs.h
+@@ -31,10 +31,10 @@ SDL_PROC_UNUSED(void, AAudioStreamBuilder_setSamplesPerFrame, (AAudioStreamBuild
+ SDL_PROC(void, AAudioStreamBuilder_setFormat, (AAudioStreamBuilder * builder, aaudio_format_t format))
+ SDL_PROC_UNUSED(void, AAudioStreamBuilder_setSharingMode, (AAudioStreamBuilder * builder, aaudio_sharing_mode_t sharingMode))
+ SDL_PROC(void, AAudioStreamBuilder_setDirection, (AAudioStreamBuilder * builder, aaudio_direction_t direction))
+-SDL_PROC_UNUSED(void, AAudioStreamBuilder_setBufferCapacityInFrames, (AAudioStreamBuilder * builder, int32_t numFrames))
++SDL_PROC(void, AAudioStreamBuilder_setBufferCapacityInFrames, (AAudioStreamBuilder * builder, int32_t numFrames))
+ SDL_PROC_UNUSED(void, AAudioStreamBuilder_setPerformanceMode, (AAudioStreamBuilder * builder, aaudio_performance_mode_t mode))
+-SDL_PROC_UNUSED(void, AAudioStreamBuilder_setUsage, (AAudioStreamBuilder * builder, aaudio_usage_t usage))                                         /* API 28 */
+-SDL_PROC_UNUSED(void, AAudioStreamBuilder_setContentType, (AAudioStreamBuilder * builder, aaudio_content_type_t contentType))                      /* API 28 */
++SDL_PROC(void, AAudioStreamBuilder_setUsage, (AAudioStreamBuilder * builder, aaudio_usage_t usage))                                         /* API 28 */
++SDL_PROC(void, AAudioStreamBuilder_setContentType, (AAudioStreamBuilder * builder, aaudio_content_type_t contentType))                      /* API 28 */
+ SDL_PROC_UNUSED(void, AAudioStreamBuilder_setInputPreset, (AAudioStreamBuilder * builder, aaudio_input_preset_t inputPreset))                      /* API 28 */
+ SDL_PROC_UNUSED(void, AAudioStreamBuilder_setAllowedCapturePolicy, (AAudioStreamBuilder * builder, aaudio_allowed_capture_policy_t capturePolicy)) /* API 29 */
+ SDL_PROC_UNUSED(void, AAudioStreamBuilder_setSessionId, (AAudioStreamBuilder * builder, aaudio_session_id_t sessionId))                            /* API 28 */
+@@ -54,8 +54,8 @@ SDL_PROC(aaudio_stream_state_t, AAudioStream_getState, (AAudioStream * stream))
+ SDL_PROC_UNUSED(aaudio_result_t, AAudioStream_waitForStateChange, (AAudioStream * stream, aaudio_stream_state_t inputState, aaudio_stream_state_t *nextState, int64_t timeoutNanoseconds))
+ SDL_PROC(aaudio_result_t, AAudioStream_read, (AAudioStream * stream, void *buffer, int32_t numFrames, int64_t timeoutNanoseconds))
+ SDL_PROC(aaudio_result_t, AAudioStream_write, (AAudioStream * stream, const void *buffer, int32_t numFrames, int64_t timeoutNanoseconds))
+-SDL_PROC_UNUSED(aaudio_result_t, AAudioStream_setBufferSizeInFrames, (AAudioStream * stream, int32_t numFrames))
+-SDL_PROC_UNUSED(int32_t, AAudioStream_getBufferSizeInFrames, (AAudioStream * stream))
++SDL_PROC(aaudio_result_t, AAudioStream_setBufferSizeInFrames, (AAudioStream * stream, int32_t numFrames))
++SDL_PROC(int32_t, AAudioStream_getBufferSizeInFrames, (AAudioStream * stream))
+ SDL_PROC_UNUSED(int32_t, AAudioStream_getFramesPerBurst, (AAudioStream * stream))
+ SDL_PROC_UNUSED(int32_t, AAudioStream_getBufferCapacityInFrames, (AAudioStream * stream))
+ SDL_PROC_UNUSED(int32_t, AAudioStream_getFramesPerDataCallback, (AAudioStream * stream))
+@@ -68,8 +68,8 @@ SDL_PROC(aaudio_format_t, AAudioStream_getFormat, (AAudioStream * stream))
+ SDL_PROC_UNUSED(aaudio_sharing_mode_t, AAudioStream_getSharingMode, (AAudioStream * stream))
+ SDL_PROC_UNUSED(aaudio_performance_mode_t, AAudioStream_getPerformanceMode, (AAudioStream * stream))
+ SDL_PROC_UNUSED(aaudio_direction_t, AAudioStream_getDirection, (AAudioStream * stream))
+-SDL_PROC_UNUSED(int64_t, AAudioStream_getFramesWritten, (AAudioStream * stream))
+-SDL_PROC_UNUSED(int64_t, AAudioStream_getFramesRead, (AAudioStream * stream))
++SDL_PROC(int64_t, AAudioStream_getFramesWritten, (AAudioStream * stream))
++SDL_PROC(int64_t, AAudioStream_getFramesRead, (AAudioStream * stream))
+ SDL_PROC_UNUSED(aaudio_session_id_t, AAudioStream_getSessionId, (AAudioStream * stream)) /* API 28 */
+ SDL_PROC(aaudio_result_t, AAudioStream_getTimestamp, (AAudioStream * stream, clockid_t clockid, int64_t *framePosition, int64_t *timeNanoseconds))
+ SDL_PROC_UNUSED(aaudio_usage_t, AAudioStream_getUsage, (AAudioStream * stream))                                 /* API 28 */
+diff --git a/src/audio/openslES/SDL_openslES.c b/src/audio/openslES/SDL_openslES.c
+index 278e891..6b8a318 100644
+--- a/src/audio/openslES/SDL_openslES.c
++++ b/src/audio/openslES/SDL_openslES.c
+@@ -623,10 +623,26 @@ static void openslES_WaitDevice(_THIS)
+ {
+     struct SDL_PrivateAudioData *audiodata = this->hidden;
+ 
++    SLAndroidSimpleBufferQueueState state;
++
+     LOGV("openslES_WaitDevice()");
+ 
+     /* Wait for an audio chunk to finish */
+     SDL_SemWait(audiodata->playsem);
++
++    /* One callback too many (seen as a failed Enqueue, or after the system
++     * rebuilds the output) would leave the semaphore ahead for good: from then
++     * on the buffer being heard is the one being written, a permanent
++     * distortion. The queue itself says whether a buffer is really free; the
++     * extra post is dropped by waiting for the next one. */
++    while (bqPlayerBufferQueue != NULL
++           && (*bqPlayerBufferQueue)->GetState(bqPlayerBufferQueue, &state) == SL_RESULT_SUCCESS
++           && state.count >= NUM_BUFFERS) {
++        __android_log_print(ANDROID_LOG_WARN, "DiabloVRAudio", "queue full (%u): one callback too many dropped", (unsigned)state.count);
++        if (SDL_SemWaitTimeout(audiodata->playsem, 500) != 0) {
++            break; /* paused or stopped */
++        }
++    }
+ }
+ 
+ static void openslES_PlayDevice(_THIS)
+@@ -639,15 +655,17 @@ static void openslES_PlayDevice(_THIS)
+     /* Queue it up */
+     result = (*bqPlayerBufferQueue)->Enqueue(bqPlayerBufferQueue, audiodata->pmixbuff[audiodata->next_buffer], this->spec.size);
+ 
+-    audiodata->next_buffer++;
+-    if (audiodata->next_buffer >= NUM_BUFFERS) {
+-        audiodata->next_buffer = 0;
+-    }
+-
+     /* If Enqueue fails, callback won't be called.
+-     * Post the semphore, not to run out of buffer */
++     * Post the semphore, not to run out of buffer. The buffer was not queued:
++     * it stays the next one, or the order would be off by one from here on. */
+     if (SL_RESULT_SUCCESS != result) {
+         SDL_SemPost(audiodata->playsem);
++        return;
++    }
++
++    audiodata->next_buffer++;
++    if (audiodata->next_buffer >= NUM_BUFFERS) {
++        audiodata->next_buffer = 0;
+     }
+ }
+ 

@@ -19,6 +19,10 @@
 #include "qol/floatingnumbers.h"
 #include "utils/language.h"
 
+#ifdef DEVILUTIONX_QUEST_VR
+#include "platform/android/quest_vr_menu.h"
+#endif
+
 namespace devilution {
 namespace {
 
@@ -38,6 +42,9 @@ TMenuItem sgSingleMenu[] = {
 	// dwFlags,      pszStr,          fnMenu
 	{ GMENU_ENABLED, N_("Save Game"), &gamemenu_save_game },
 	{ GMENU_ENABLED, N_("Options"),   &GamemenuOptions    },
+#ifdef DEVILUTIONX_QUEST_VR
+	{ GMENU_ENABLED, "VR",            &questvr::OpenVrMenu },
+#endif
 	{ GMENU_ENABLED, N_("New Game"),  &GamemenuNewGame    },
 	{ GMENU_ENABLED, N_("Load Game"), &gamemenu_load_game },
 	{ GMENU_ENABLED, N_("Quit Game"), &gamemenu_quit_game },
@@ -49,6 +56,9 @@ TMenuItem sgMultiMenu[] = {
 	// clang-format off
 	// dwFlags,      pszStr,                fnMenu
 	{ GMENU_ENABLED, N_("Options"),         &GamemenuOptions     },
+#ifdef DEVILUTIONX_QUEST_VR
+	{ GMENU_ENABLED, "VR",                  &questvr::OpenVrMenu },
+#endif
 	{ GMENU_ENABLED, N_("New Game"),        &GamemenuNewGame     },
 	{ GMENU_ENABLED, N_("Restart In Town"), &GamemenuRestartTown },
 	{ GMENU_ENABLED, N_("Quit Game"),       &gamemenu_quit_game  },
@@ -77,9 +87,15 @@ const char *const SoundToggleNames[] = {
 	N_("Sound Disabled"),
 };
 
+#ifdef DEVILUTIONX_QUEST_VR
+constexpr int VrItems = 1; // the VR entry after Options
+#else
+constexpr int VrItems = 0;
+#endif
+
 void GamemenuUpdateSingle()
 {
-	sgSingleMenu[3].setEnabled(gbValidSaveFile);
+	sgSingleMenu[3 + VrItems].setEnabled(gbValidSaveFile);
 
 	bool enable = MyPlayer->_pmode != PM_DEATH && !MyPlayerIsDead;
 
@@ -88,7 +104,7 @@ void GamemenuUpdateSingle()
 
 void GamemenuUpdateMulti()
 {
-	sgMultiMenu[2].setEnabled(MyPlayerIsDead);
+	sgMultiMenu[2 + VrItems].setEnabled(MyPlayerIsDead);
 }
 
 void GamemenuPrevious(bool /*bActivate*/)

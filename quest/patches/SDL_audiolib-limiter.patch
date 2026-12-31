@@ -1,0 +1,115 @@
+diff --git a/src/stream_p.cpp b/src/stream_p.cpp
+index 3b6ee62..2971672 100644
+--- a/src/stream_p.cpp
++++ b/src/stream_p.cpp
+@@ -12,6 +12,69 @@
+ #include <cmath>
+ #include <mutex>
+ #include <type_traits>
++#ifdef __ANDROID__
++#    include <cstdio>
++// SDL_aaudio.c (patched): logcat and vr_audio.txt in the game's folder.
++extern "C" void DiabloVrAudioLog(const char* text);
++extern "C" void DiabloVrAudioState(char* text, size_t size);
++#endif
++
++/* Peak limiter for the final mix (Diablo VR). Several loud sounds over the
++ * music add up to more than full scale, and the converter would cut the tops
++ * off, which is heard as a blown speaker. The mix is turned down for a moment
++ * instead. It works on short blocks and delays the sound by one block, so the
++ * gain is already down when the peak arrives.
++ */
++namespace {
++constexpr int LimBlock = 128; // frames, 3 ms at 48 kHz
++constexpr float LimCeiling = 0.95f;
++float gLimHeld[LimBlock * 2] = {}; // the delayed block, before the gain
++float gLimHeldPeak = 0.f;
++float gLimGain = 1.f; // where the last block ended
++int gLimFill = 0;
++float gLimNext[LimBlock * 2] = {}; // the block being collected
++float gLimOut[LimBlock * 2] = {};  // the finished block being handed out
++
++/* Turns gLimHeld into gLimOut and gLimNext into gLimHeld. */
++void limiterStep(const int channels, const float release)
++{
++    float nextPeak = 0.f;
++    for (int i = 0; i < LimBlock * channels; ++i) {
++        nextPeak = std::max(nextPeak, std::fabs(gLimNext[i]));
++    }
++    const float peak = std::max(gLimHeldPeak, nextPeak);
++    const float wanted = peak > LimCeiling ? LimCeiling / peak : 1.f;
++    // Down at once (within the block before the peak), up slowly.
++    const float end = wanted < gLimGain ? wanted : gLimGain + (wanted - gLimGain) * release;
++    const float start = gLimGain;
++    for (int f = 0; f < LimBlock; ++f) {
++        const float g = start + (end - start) * (f + 1) / LimBlock;
++        for (int c = 0; c < channels; ++c) {
++            gLimOut[f * channels + c] = gLimHeld[f * channels + c] * g;
++        }
++    }
++    gLimGain = end;
++    std::copy(gLimNext, gLimNext + LimBlock * channels, gLimHeld);
++    gLimHeldPeak = nextPeak;
++}
++
++/* Returns the loudest sample before the limiter. */
++float limitMix(float buf[], const int samples, const int channels, const int freq)
++{
++    const float release = 1.f - std::exp(-static_cast<float>(LimBlock) / (0.25f * freq));
++    float loudest = 0.f;
++    for (int i = 0; i < samples; ++i) {
++        loudest = std::max(loudest, std::fabs(buf[i]));
++        gLimNext[gLimFill] = buf[i];
++        buf[i] = gLimOut[gLimFill];
++        if (++gLimFill == LimBlock * channels) {
++            limiterStep(channels, release);
++            gLimFill = 0;
++        }
++    }
++    return loudest;
++}
++} // namespace
+ 
+ void (*Aulib::Stream_priv::fSampleConverter)(Uint8[], const Buffer<float>& src) = nullptr;
+ SDL_AudioSpec Aulib::Stream_priv::fAudioSpec;
+@@ -221,6 +284,40 @@ void Aulib::Stream_priv::fSdlCallbackImpl(void* /*unused*/, Uint8 out[], int out
+             stream->invokeLoopCallback();
+         }
+     }
++    const float loudest = limitMix(fFinalMixBuf.get(), out_len_samples, fAudioSpec.channels, fAudioSpec.freq);
++#ifdef __ANDROID__
++    // Once a minute: what the mixer went through (tag DiabloVRAudio).
++    static float minuteLoudest = 0.f, minuteGain = 1.f;
++    static size_t minuteVoices = 0;
++    static int minuteBlocks = 0, minuteOver = 0;
++    static Uint32 minuteStart = 0;
++    minuteLoudest = std::max(minuteLoudest, loudest);
++    minuteGain = std::min(minuteGain, gLimGain);
++    minuteVoices = std::max(minuteVoices, streamList.size());
++    minuteOver += loudest > 1.f ? 1 : 0;
++    ++minuteBlocks;
++    const Uint32 minuteNow = SDL_GetTicks();
++    if (minuteStart == 0) {
++        minuteStart = minuteNow;
++    } else if (minuteNow - minuteStart >= 60000) {
++        char state[160], line[400];
++        DiabloVrAudioState(state, sizeof(state));
++        std::snprintf(line, sizeof(line),
++                      "%d blocks in %u ms (expected %d), loudest %.2f, over full scale %d, "
++                      "lowest gain %.2f, voices %d; %s",
++                      minuteBlocks, minuteNow - minuteStart,
++                      static_cast<int>((minuteNow - minuteStart) * 0.001f * fAudioSpec.freq / out_len_frames),
++                      minuteLoudest, minuteOver, minuteGain, static_cast<int>(minuteVoices), state);
++        DiabloVrAudioLog(line);
++        minuteLoudest = 0.f;
++        minuteGain = 1.f;
++        minuteVoices = 0;
++        minuteBlocks = minuteOver = 0;
++        minuteStart = minuteNow;
++    }
++#else
++    (void)loudest;
++#endif
+     Stream_priv::fSampleConverter(out, fFinalMixBuf);
+ }
+ 

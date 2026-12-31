@@ -3179,8 +3179,8 @@ void CheckPlrSpell(bool isShiftHeld, SpellID spellID, SpellType spellType)
 			return;
 
 		if (
-		    (IsLeftPanelOpen() && GetLeftPanel().contains(MousePosition))      // inside left panel
-		    || (IsRightPanelOpen() && GetRightPanel().contains(MousePosition)) // inside right panel
+		    (IsLeftPanelOpen() && PanelHit(GetLeftPanel()))      // inside left panel
+		    || (IsRightPanelOpen() && PanelHit(GetRightPanel())) // inside right panel
 		) {
 			if (spellID != SpellID::Healing
 			    && spellID != SpellID::Identify

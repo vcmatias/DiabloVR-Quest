@@ -74,6 +74,20 @@ bool InGameMenu()
 	    || (MyPlayer != nullptr && MyPlayer->_pInvincible && MyPlayer->_pHitPoints == 0);
 }
 
+#ifdef DEVILUTIONX_QUEST_VR
+/** A menu, store, text or the quest log answers to yes / no instead of the game. */
+bool QuestVrMenuTakesButtons()
+{
+	return InGameMenu() || QuestLogIsOpen;
+}
+
+/** Which pad button the menus take as "yes" depends on the pad layout. */
+bool QuestVrConfirmIsB()
+{
+	return TranslateTo(GamepadType, ControllerButton_BUTTON_B) == ControllerButton_BUTTON_A;
+}
+#endif
+
 namespace {
 
 int Slot = SLOTXY_INV_FIRST;
@@ -1421,6 +1435,13 @@ using HandleLeftStickOrDPadFn = void (*)(devilution::AxisDirection);
 
 HandleLeftStickOrDPadFn GetLeftStickOrDPadGameUIHandler()
 {
+#ifdef DEVILUTIONX_QUEST_VR
+	// Quest: the left stick always walks; panels are used with the pointer. Only the shops keep it.
+	if (stextflag != TalkID::None) {
+		return &StoreMove;
+	}
+	return nullptr;
+#endif
 	if (IsStashOpen) {
 		return &StashMove;
 	}

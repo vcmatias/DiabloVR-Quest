@@ -239,6 +239,16 @@ if(DISCORD_INTEGRATION)
   )
 endif()
 
+if(DEVILUTIONX_QUEST_VR OR QUESTVR_DESKTEST)
+  list(APPEND libdevilutionx_SRCS engine/render/dungeon_kit.cpp platform/android/quest_vr_menu.cpp)
+endif()
+# The game with the VR menu and the diorama's game side on a desktop, no headset (tests).
+if(QUESTVR_DESKTEST)
+  add_compile_definitions(DEVILUTIONX_QUEST_VR)
+  list(APPEND libdevilutionx_SRCS platform/android/quest_vr_desk.cpp platform/android/quest_vr_bindings.cpp
+    platform/android/quest_vr_diorama.cpp engine/render/town_bake.cpp)
+endif()
+
 add_devilutionx_library(libdevilutionx OBJECT ${libdevilutionx_SRCS})
 target_include_directories(libdevilutionx PUBLIC ${CMAKE_CURRENT_BINARY_DIR})
 

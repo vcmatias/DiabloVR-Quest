@@ -176,6 +176,14 @@ void snd_play_snd(TSnd *pSnd, int lVolume, int lPan)
 
 	SoundSample *sound = &pSnd->DSB;
 	if (sound->IsPlaying()) {
+#ifdef DEVILUTIONX_QUEST_VR
+		// Like the original game, which kept 8 buffers for repeated sounds.
+		{
+			const std::lock_guard<SdlMutex> lock(*duplicateSoundsMutex);
+			if (duplicateSounds.size() >= 8)
+				return;
+		}
+#endif
 		sound = DuplicateSound(*sound);
 		if (sound == nullptr)
 			return;
@@ -214,7 +222,15 @@ void snd_init()
 	// Initialize the SDL_audiolib library. Set the output sample rate to
 	// 22kHz, the audio format to 16-bit signed, use 2 output channels
 	// (stereo), and a 2KiB output buffer.
-	if (!Aulib::init(*sgOptions.Audio.sampleRate, AUDIO_S16, *sgOptions.Audio.channels, *sgOptions.Audio.bufferSize, *sgOptions.Audio.device)) {
+#if defined(DEVILUTIONX_QUEST_VR) || defined(QUESTVR_DESKTEST)
+	// Always the headset's own rate, so its mixer (Horizon Audio Service) has
+	// nothing to convert: every sound is brought to 48 kHz here, where it can be
+	// checked. Small blocks; the output keeps 128 ms waiting (SDL_aaudio.c, patched).
+	const uint32_t outputRate = 48000, outputFrames = 1024;
+#else
+	const uint32_t outputRate = *sgOptions.Audio.sampleRate, outputFrames = *sgOptions.Audio.bufferSize;
+#endif
+	if (!Aulib::init(outputRate, AUDIO_S16, *sgOptions.Audio.channels, outputFrames, *sgOptions.Audio.device)) {
 		LogError(LogCategory::Audio, "Failed to initialize audio (Aulib::init): {}", SDL_GetError());
 		return;
 	}

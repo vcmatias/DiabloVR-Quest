@@ -787,6 +787,8 @@ struct PadmapperOptions : OptionCategoryBase {
 	string_view ActionNameTriggeredByButtonEvent(ControllerButtonEvent ctrlEvent) const;
 	string_view InputNameForAction(string_view actionName, bool useShortName = false) const;
 	ControllerButtonCombo ButtonComboForAction(string_view actionName) const;
+	/** Runs an action directly by key (used by the Quest VR controller layers). */
+	bool TriggerAction(string_view actionKey, bool pressed) const;
 
 private:
 	std::forward_list<Action> actions;

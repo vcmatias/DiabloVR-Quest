@@ -31,6 +31,7 @@ public class DevilutionXSDLActivity extends SDLActivity {
 		fileManager = new ExternalFilesManager(this);
 
 		migrateSaveGames();
+		installBundledShareware();
 
 		super.onCreate(savedInstanceState);
 	}
@@ -92,6 +93,38 @@ public class DevilutionXSDLActivity extends SDLActivity {
 		return !fileManager.hasFile("diabdat.mpq") &&
 				!fileManager.hasFile("DIABDAT.MPQ") &&
 				!fileManager.hasFile("spawn.mpq");
+	}
+
+	/**
+	 * Quest VR build: the shareware spawn.mpq ships inside the APK so the game
+	 * starts without the 2D download screen. A DIABDAT.MPQ copied to the same
+	 * folder takes precedence automatically.
+	 */
+	private void installBundledShareware() {
+		if (fileManager.hasFile("diabdat.mpq") || fileManager.hasFile("DIABDAT.MPQ")) {
+			// Full game present: the bundled shareware is not needed any more.
+			//noinspection ResultOfMethodCallIgnored
+			fileManager.getFile("spawn.mpq").delete();
+			return;
+		}
+		if (fileManager.hasFile("spawn.mpq"))
+			return;
+		File target = fileManager.getFile("spawn.mpq");
+		File tmp = fileManager.getFile("spawn.mpq.part");
+		try (java.io.InputStream in = getAssets().open("spawn.mpq");
+		     java.io.OutputStream out = new java.io.FileOutputStream(tmp)) {
+			byte[] buffer = new byte[1 << 16];
+			int n;
+			while ((n = in.read(buffer)) > 0)
+				out.write(buffer, 0, n);
+		} catch (java.io.IOException e) {
+			android.util.Log.e("DiabloVR", "Could not unpack spawn.mpq", e);
+			//noinspection ResultOfMethodCallIgnored
+			tmp.delete();
+			return;
+		}
+		//noinspection ResultOfMethodCallIgnored
+		tmp.renameTo(target);
 	}
 
 	private void migrateSaveGames() {

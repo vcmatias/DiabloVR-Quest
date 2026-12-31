@@ -1,5 +1,8 @@
 def buildAsLibrary = project.hasProperty('BUILD_AS_LIBRARY')
 def buildAsApplication = !buildAsLibrary
+// Where quest/tools/fetch_deps.sh put the libraries.
+def questDeps = System.getenv("QUESTVR_DEPS") ?: "/root/deps"
+def questKey = file(System.getenv("QUESTVR_KEYSTORE") ?: "questvr.keystore")
 if (buildAsApplication) {
 	apply plugin: 'com.android.application'
 } else {
@@ -11,21 +14,39 @@ android {
 	compileSdk 36
 	defaultConfig {
 		if (buildAsApplication) {
-			applicationId "org.diasurgical.devilutionx"
+			// QUESTVR_APP_ID: a separate package for side-by-side tests on the headset.
+			applicationId project.findProperty('QUESTVR_APP_ID') ?: "org.diasurgical.devilutionx.questvr"
 		}
-		minSdkVersion 21
-		targetSdkVersion 36
-		versionCode 32
-		versionName project.file('../../VERSION').text.trim()
+		minSdkVersion 29
+		targetSdkVersion 32
+		// Every Quest delivery carries its number (QUESTVR_VERSION, e.g. 28).
+		versionCode 100 + (project.findProperty('QUESTVR_VERSION') ?: '28').toInteger()
+		versionName project.file('../../VERSION').text.trim() + '-vr' + (project.findProperty('QUESTVR_VERSION') ?: '28')
 		externalNativeBuild {
 			cmake {
-				arguments "-DANDROID_STL=c++_static"
-				abiFilters 'armeabi-v7a', 'arm64-v8a', 'x86', 'x86_64'
+				arguments "-DANDROID_STL=c++_static", "-DDEVILUTIONX_QUEST_VR=ON", "-DOPENXR_LOADER_LIB=${project.file('libs/arm64-v8a/libopenxr_loader.so')}", "-DOPENXR_INCLUDE_DIR=${questDeps}/openxr/aar/prefab/modules/headers/include", "-DFETCHCONTENT_SOURCE_DIR_SDL2=${questDeps}/SDL2", "-DFETCHCONTENT_SOURCE_DIR_SDL_AUDIOLIB=${questDeps}/SDL_audiolib", "-DFETCHCONTENT_SOURCE_DIR_SDL_IMAGE=${questDeps}/SDL_image", "-DFETCHCONTENT_SOURCE_DIR_ASIO=${questDeps}/asio", "-DFETCHCONTENT_SOURCE_DIR_LIBFMT=${questDeps}/libfmt", "-DFETCHCONTENT_SOURCE_DIR_LIBMPQ=${questDeps}/libmpq", "-DFETCHCONTENT_SOURCE_DIR_LIBPNG=${questDeps}/libpng", "-DFETCHCONTENT_SOURCE_DIR_LIBSMACKERDEC=${questDeps}/libsmackerdec", "-DFETCHCONTENT_SOURCE_DIR_SIMPLEINI=${questDeps}/simpleini", "-DFETCHCONTENT_SOURCE_DIR_ZLIB=${questDeps}/zlib"
+				abiFilters 'arm64-v8a'
 			}
+		}
+	}
+	lint {
+		checkReleaseBuilds false
+		abortOnError false
+	}
+	androidResources {
+		noCompress 'mpq'
+	}
+	signingConfigs {
+		questvr {
+			storeFile questKey
+			storePassword "questvr"
+			keyAlias "questvr"
+			keyPassword "questvr"
 		}
 	}
 	buildTypes {
 		release {
+			signingConfig questKey.exists() ? signingConfigs.questvr : signingConfigs.debug
 			minifyEnabled false
 			proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
 		}
@@ -41,6 +62,7 @@ android {
 	if (!project.hasProperty('EXCLUDE_NATIVE_LIBS')) {
 		sourceSets.main {
 			jniLibs.srcDir 'libs'
+			assets.srcDirs += 'quest-assets'
 		}
 		externalNativeBuild {
 			cmake {

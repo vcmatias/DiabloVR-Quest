@@ -349,21 +349,21 @@ void LeftMouseDown(uint16_t modState)
 
 	if (!GetMainPanel().contains(MousePosition)) {
 		if (!gmenu_is_active() && !TryIconCurs()) {
-			if (QuestLogIsOpen && GetLeftPanel().contains(MousePosition)) {
+			if (QuestLogIsOpen && PanelHit(GetLeftPanel())) {
 				QuestlogESC();
 			} else if (qtextflag) {
 				qtextflag = false;
 				stream_stop();
-			} else if (chrflag && GetLeftPanel().contains(MousePosition)) {
+			} else if (chrflag && PanelHit(GetLeftPanel())) {
 				CheckChrBtns();
-			} else if (invflag && GetRightPanel().contains(MousePosition)) {
+			} else if (invflag && PanelHit(GetRightPanel())) {
 				if (!DropGoldFlag)
 					CheckInvItem(isShiftHeld, isCtrlHeld);
-			} else if (IsStashOpen && GetLeftPanel().contains(MousePosition)) {
+			} else if (IsStashOpen && PanelHit(GetLeftPanel())) {
 				if (!IsWithdrawGoldOpen)
 					CheckStashItem(MousePosition, isShiftHeld, isCtrlHeld);
 				CheckStashButtonPress(MousePosition);
-			} else if (sbookflag && GetRightPanel().contains(MousePosition)) {
+			} else if (sbookflag && PanelHit(GetRightPanel())) {
 				CheckSBook();
 			} else if (!MyPlayer->HoldItem.isEmpty()) {
 				if (!TryOpenDungeonWithMouse()) {
@@ -431,7 +431,7 @@ void RightMouseDown(bool isShiftHeld)
 		SetSpell();
 		return;
 	}
-	if (sbookflag && GetRightPanel().contains(MousePosition))
+	if (sbookflag && PanelHit(GetRightPanel()))
 		return;
 	if (TryIconCurs())
 		return;
@@ -3068,3 +3068,115 @@ void PrintScreen(SDL_Keycode vkey)
 }
 
 } // namespace devilution
+
+#ifdef DEVILUTIONX_QUEST_VR
+namespace devilution {
+
+/** Quest test cheats: jump between dungeon levels, reveal the map, heal. */
+void QuestVrCheat(const char *what)
+{
+	if (!gbRunGame || MyPlayer == nullptr)
+		return;
+	Player &player = *MyPlayer;
+	const string_view cmd { what };
+	if (cmd == "@warp+1" || cmd == "@warp-1" || cmd.substr(0, 6) == "@goto:") {
+		const int maxLevel = gbIsSpawn ? 2 : (gbIsHellfire ? 24 : 16);
+		const int current = setlevel ? 0 : static_cast<int>(currlevel);
+		int wanted = current + (cmd == "@warp+1" ? 1 : -1);
+		if (cmd.substr(0, 6) == "@goto:")
+			wanted = std::atoi(std::string(cmd.substr(6)).c_str());
+		const int level = std::max(0, std::min(maxLevel, wanted));
+		if (!setlevel && player.isOnLevel(level))
+			return;
+		StartNewLvl(player, level != 21 ? interface_mode::WM_DIABNEXTLVL : interface_mode::WM_DIABTOWNWARP, level);
+	} else if (cmd == "@reveal") {
+		for (int x = 0; x < DMAXX; x++)
+			for (int y = 0; y < DMAXY; y++)
+				AutomapView[x][y] = MAP_EXP_SELF;
+	} else if (cmd.substr(0, 5) == "@door" || cmd.substr(0, 7) == "@piece:") {
+		// Stand in front of the Nth door / on the first tile next to megatile K.
+		const bool door = cmd[1] == 'd';
+		const std::string arg { cmd.substr(door ? 5 : 7) };
+		int wanted = door ? std::max(1, std::atoi(arg.c_str() + (arg.empty() ? 0 : 1))) : 1;
+		auto stand = [&](Point at) {
+			for (int r = 1; r < 5; r++) {
+				for (int x = at.x - r; x <= at.x + r; x++) {
+					for (int y = at.y - r; y <= at.y + r; y++) {
+						const Point p { x, y };
+						if (!InDungeonBounds(p) || p == at || !PosOkPlayer(player, p))
+							continue;
+						FixPlrWalkTags(player);
+						player.position.tile = p;
+						player.position.future = p;
+						player.position.old = p;
+						dPlayer[p.x][p.y] = static_cast<int8_t>(player.getId() + 1);
+						FixPlayerLocation(player, player._pdir);
+						StartStand(player, player._pdir);
+						return;
+					}
+				}
+			}
+		};
+		if (door) {
+			for (int i = 0; i < ActiveObjectCount; i++) {
+				const Object &object = Objects[ActiveObjects[i]];
+				if (object.isDoor() && --wanted == 0) {
+					stand(object.position);
+					return;
+				}
+			}
+		} else {
+			int piece = 0, dx = -1, dy = -1;
+			std::sscanf(arg.c_str(), "%d:%d:%d", &piece, &dx, &dy);
+			for (int x = 0; x < DMAXX; x++) {
+				for (int y = 0; y < DMAXY; y++) {
+					if (dungeon[x][y] == piece) {
+						if (dy >= 0) { // @piece:K:DX:DY: exactly this tile
+							const Point p { 16 + x * 2 + dx, 16 + y * 2 + dy };
+							Log("test: piece {} tile {},{} walkable {}", piece, dx, dy, PosOkPlayer(player, p));
+							FixPlrWalkTags(player);
+							player.position.tile = player.position.future = player.position.old = p;
+							dPlayer[p.x][p.y] = static_cast<int8_t>(player.getId() + 1);
+							FixPlayerLocation(player, player._pdir);
+							StartStand(player, player._pdir);
+							return;
+						}
+						stand({ 16 + x * 2, 16 + y * 2 });
+						return;
+					}
+				}
+			}
+		}
+	} else if (cmd.substr(0, 4) == "@at:") { // stand on this tile
+		int x = 0, y = 0;
+		std::sscanf(std::string(cmd.substr(4)).c_str(), "%d:%d", &x, &y);
+		const Point p { x, y };
+		if (!InDungeonBounds(p) || !PosOkPlayer(player, p))
+			return;
+		FixPlrWalkTags(player);
+		player.position.tile = player.position.future = player.position.old = p;
+		dPlayer[p.x][p.y] = static_cast<int8_t>(player.getId() + 1);
+		FixPlayerLocation(player, player._pdir);
+		StartStand(player, player._pdir);
+	} else if (cmd == "@open") {
+		// Open or close the nearest door.
+		Object *best = nullptr;
+		for (int i = 0; i < ActiveObjectCount; i++) {
+			Object &object = Objects[ActiveObjects[i]];
+			if (object.isDoor() && (best == nullptr || object.position.WalkingDistance(player.position.tile) < best->position.WalkingDistance(player.position.tile)))
+				best = &object;
+		}
+		if (best != nullptr)
+			OperateObject(player, *best);
+	} else if (cmd == "@heal") {
+		player._pHitPoints = player._pMaxHP;
+		player._pHPBase = player._pMaxHPBase;
+		player._pMana = player._pMaxMana;
+		player._pManaBase = player._pMaxManaBase;
+		RedrawComponent(PanelDrawComponent::Health);
+		RedrawComponent(PanelDrawComponent::Mana);
+	}
+}
+
+} // namespace devilution
+#endif

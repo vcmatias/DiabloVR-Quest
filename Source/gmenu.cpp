@@ -46,6 +46,8 @@ constexpr int SliderFillMax = SliderValueWidth - SliderMarkerWidth / 2 - 1;
 
 constexpr int GMenuTop = 117;
 constexpr int GMenuItemHeight = 45;
+/** Room for the items above the main panel. */
+constexpr int GMenuItemsHeight = 238;
 
 OptionalOwnedClxSpriteList optbar_cel;
 OptionalOwnedClxSpriteList PentSpin_cel;
@@ -57,6 +59,13 @@ int LogoAnim_tick;
 uint8_t LogoAnim_frame;
 void (*gmenu_current_option)();
 int sgCurrentMenuIdx;
+const GMenuPage *currentPage;
+
+/** Long menus are set a little closer, so that they end above the main panel. */
+int GmenuItemHeight()
+{
+	return std::min(GMenuItemHeight, GMenuItemsHeight / std::max(1, sgCurrentMenuIdx));
+}
 
 void GmenuUpDown(bool isDown)
 {
@@ -141,6 +150,13 @@ void GameMenuMove()
 {
 	static AxisDirectionRepeater repeater;
 	const AxisDirection moveDir = repeater.Get(GetLeftStickOrDpadDirection(false));
+	if (currentPage != nullptr) {
+		const int dx = moveDir.x == AxisDirectionX_RIGHT ? 1 : moveDir.x == AxisDirectionX_LEFT ? -1 : 0;
+		const int dy = moveDir.y == AxisDirectionY_DOWN ? 1 : moveDir.y == AxisDirectionY_UP ? -1 : 0;
+		if (dx != 0 || dy != 0)
+			currentPage->move(dx, dy);
+		return;
+	}
 	if (moveDir.x != AxisDirectionX_NONE)
 		GmenuLeftRight(moveDir.x == AxisDirectionX_RIGHT);
 	if (moveDir.y != AxisDirectionY_NONE)
@@ -168,6 +184,11 @@ int GmenuGetSliderFill()
 
 TMenuItem *sgpCurrentMenu;
 
+void gmenu_set_page(const GMenuPage *page)
+{
+	currentPage = page;
+}
+
 void gmenu_draw_pause(const Surface &out)
 {
 	if (leveltype != DTYPE_TOWN)
@@ -192,6 +213,7 @@ void gmenu_init_menu()
 	sgpCurrentMenu = nullptr;
 	sgpCurrItem = nullptr;
 	gmenu_current_option = nullptr;
+	currentPage = nullptr;
 	sgCurrentMenuIdx = 0;
 	isDraggingSlider = false;
 
@@ -216,6 +238,7 @@ void gmenu_set_items(TMenuItem *pItem, void (*gmFunc)())
 {
 	PauseMode = 0;
 	isDraggingSlider = false;
+	currentPage = nullptr;
 	sgpCurrentMenu = pItem;
 	gmenu_current_option = gmFunc;
 	if (gmenu_current_option != nullptr) {
@@ -240,6 +263,10 @@ void gmenu_draw(const Surface &out)
 		GameMenuMove();
 		if (gmenu_current_option != nullptr)
 			gmenu_current_option();
+		if (currentPage != nullptr) {
+			currentPage->draw(out);
+			return;
+		}
 		if (gbIsHellfire) {
 			const uint32_t ticks = SDL_GetTicks();
 			if ((int)(ticks - LogoAnim_tick) > 25) {
@@ -258,7 +285,7 @@ void gmenu_draw(const Surface &out)
 			while (i->fnMenu != nullptr) {
 				GmenuDrawMenuItem(out, i, y);
 				i++;
-				y += GMenuItemHeight;
+				y += GmenuItemHeight();
 			}
 		}
 	}
@@ -268,6 +295,8 @@ bool gmenu_presskeys(SDL_Keycode vkey)
 {
 	if (sgpCurrentMenu == nullptr)
 		return false;
+	if (currentPage != nullptr && currentPage->press(vkey))
+		return true;
 	switch (vkey) {
 	case SDLK_KP_ENTER:
 	case SDLK_RETURN:
@@ -329,10 +358,14 @@ bool gmenu_left_mouse(bool isDown)
 	if (MousePosition.y >= GetMainPanel().position.y) {
 		return false;
 	}
+	if (currentPage != nullptr) {
+		currentPage->click(MousePosition);
+		return true;
+	}
 	if (MousePosition.y - (GMenuTop + uiPosition.y) < 0) {
 		return true;
 	}
-	int i = (MousePosition.y - (GMenuTop + uiPosition.y)) / GMenuItemHeight;
+	int i = (MousePosition.y - (GMenuTop + uiPosition.y)) / GmenuItemHeight();
 	if (i >= sgCurrentMenuIdx) {
 		return true;
 	}

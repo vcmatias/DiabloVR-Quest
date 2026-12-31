@@ -4,6 +4,9 @@
  * Implementation of the character and main control panels
  */
 #include "control.h"
+#ifdef DEVILUTIONX_QUEST_VR
+#include "platform/android/quest_vr_diorama.h"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -95,6 +98,15 @@ const Rectangle &GetLeftPanel()
 {
 	return LeftPanel;
 }
+bool PanelHit(const Rectangle &panel)
+{
+#ifdef DEVILUTIONX_QUEST_VR
+	if (questvr::DioramaActive() && questvr::PointerTarget() == 1)
+		return false; // the hand is on the board, below the floating panels
+#endif
+	return panel.contains(MousePosition);
+}
+
 const Rectangle &GetRightPanel()
 {
 	return RightPanel;
@@ -1326,6 +1338,11 @@ void DrawDurIcon(const Surface &out)
 
 void RedBack(const Surface &out)
 {
+#ifdef DEVILUTIONX_QUEST_VR
+	// The diorama shows menus on a see-through sheet: tinting its empty part would fill it.
+	if (questvr::DioramaActive())
+		return;
+#endif
 	uint8_t *dst = out.begin();
 	uint8_t *tbl = GetPauseTRN();
 	for (int h = gnViewportHeight; h != 0; h--, dst += out.pitch() - gnScreenWidth) {

@@ -4,6 +4,12 @@
 namespace devilution {
 
 const char *const CreditLines[] = {
+#ifdef DEVILUTIONX_QUEST_VR
+	"Diablo VR for Meta Quest",
+	"	Tristram (1996) clay 3D model by Brutal Diablo, brutaldiablo.com",
+	"	CC BY-NC 4.0",
+	"",
+#endif
 	N_("Game Design"),
 	"	Blizzard North",
 	"",

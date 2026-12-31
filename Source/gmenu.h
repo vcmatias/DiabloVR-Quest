@@ -78,6 +78,16 @@ void gmenu_init_menu();
 bool gmenu_is_active();
 void gmenu_set_items(TMenuItem *pItem, void (*gmFunc)());
 void gmenu_draw(const Surface &out);
+
+/** A page drawn and operated by its own code in place of the list of big items. */
+struct GMenuPage {
+	void (*draw)(const Surface &out);
+	bool (*press)(SDL_Keycode vkey); // true = handled
+	void (*click)(Point position);
+	void (*move)(int dx, int dy);
+};
+/** Shows a page (after gmenu_set_items, which closes any page). */
+void gmenu_set_page(const GMenuPage *page);
 bool gmenu_presskeys(SDL_Keycode vkey);
 bool gmenu_on_mouse_move();
 bool gmenu_left_mouse(bool isDown);

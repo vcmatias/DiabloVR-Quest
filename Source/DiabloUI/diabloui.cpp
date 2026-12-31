@@ -45,6 +45,12 @@
 // for virtual keyboard on 3DS
 #include "platform/ctr/keyboard.h"
 #endif
+#ifdef DEVILUTIONX_QUEST_VR
+#include "platform/android/quest_vr_bindings.h"
+#include "engine/palette.h"
+#include "engine/render/primitive_render.hpp"
+#include "engine/render/text_render.hpp"
+#endif
 
 namespace devilution {
 
@@ -386,6 +392,191 @@ void UiOnBackgroundChange()
 
 } // namespace
 
+#ifdef DEVILUTIONX_QUEST_VR
+namespace {
+
+/**
+ * On-screen keyboard for the Quest: while an edit field is active (hero name,
+ * game name), a keyboard covers the left half of the dialog. The hand cursor
+ * clicks its keys like any other button.
+ */
+constexpr int KbX = 18;
+constexpr int KbY = 236;
+constexpr int KbKeyW = 23;
+constexpr int KbKeyH = 40;
+constexpr int KbGap = 1;
+constexpr const char *KbRows[] = { "1234567890", "QWERTYUIOP", "ASDFGHJKL'", "ZXCVBNM-_." };
+constexpr int KbRowCount = 4;
+enum KbSpecial : int8_t {
+	KbChar,
+	KbShift,
+	KbSpace,
+	KbBackspace,
+};
+bool KbShifted = false;
+bool KbShiftLocked = false;
+
+struct KbKey {
+	SDL_Rect rect;
+	KbSpecial special;
+	char ch;
+};
+
+std::vector<KbKey> KbKeys()
+{
+	const Point ui = GetUIRectangle().position;
+	std::vector<KbKey> keys;
+	for (int r = 0; r < KbRowCount; r++) {
+		const char *row = KbRows[r];
+		for (int c = 0; row[c] != '\0'; c++) {
+			keys.push_back({ MakeSdlRect(ui.x + KbX + c * KbKeyW, ui.y + KbY + r * KbKeyH, KbKeyW - KbGap, KbKeyH - KbGap), KbChar, row[c] });
+		}
+	}
+	const int y = ui.y + KbY + KbRowCount * KbKeyH;
+	keys.push_back({ MakeSdlRect(ui.x + KbX, y, 3 * KbKeyW - KbGap, KbKeyH - KbGap), KbShift, 0 });
+	keys.push_back({ MakeSdlRect(ui.x + KbX + 3 * KbKeyW, y, 4 * KbKeyW - KbGap, KbKeyH - KbGap), KbSpace, ' ' });
+	keys.push_back({ MakeSdlRect(ui.x + KbX + 7 * KbKeyW, y, 3 * KbKeyW - KbGap, KbKeyH - KbGap), KbBackspace, 0 });
+	return keys;
+}
+
+SDL_Rect KbArea()
+{
+	const Point ui = GetUIRectangle().position;
+	return MakeSdlRect(ui.x + KbX - 4, ui.y + KbY - 4, 10 * KbKeyW + 8, (KbRowCount + 1) * KbKeyH + 8);
+}
+
+bool KbInside(const SDL_Rect &r, int x, int y)
+{
+	return x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
+}
+
+bool KbActive()
+{
+	return textInputActive && UiTextInputState.has_value();
+}
+
+bool KbUpper()
+{
+	// Names start with a capital: the first letter is upper case on its own.
+	return KbShifted || KbShiftLocked || UiTextInputState->empty();
+}
+
+uint8_t KbNearestColor(int r, int g, int b)
+{
+	int best = 0;
+	int bestDist = 1 << 30;
+	for (int i = 0; i < 256; i++) {
+		const SDL_Color &c = system_palette[i];
+		const int d = (c.r - r) * (c.r - r) + (c.g - g) * (c.g - g) + (c.b - b) * (c.b - b);
+		if (d < bestDist) {
+			bestDist = d;
+			best = i;
+		}
+	}
+	return static_cast<uint8_t>(best);
+}
+
+void KbRender()
+{
+	if (!KbActive())
+		return;
+	const Surface &out = Surface(DiabloUiSurface());
+	const uint8_t black = KbNearestColor(0, 0, 0);
+	const uint8_t frame = KbNearestColor(150, 115, 50);
+	const uint8_t hover = KbNearestColor(70, 50, 20);
+	const uint8_t lit = KbNearestColor(40, 40, 70);
+	const SDL_Rect area = KbArea();
+	FillRect(out, area.x, area.y, area.w, area.h, black);
+	UnsafeDrawBorder2px(out, MakeRectangle(area), frame);
+	const bool upper = KbUpper();
+	for (const KbKey &key : KbKeys()) {
+		const bool over = KbInside(key.rect, MousePosition.x, MousePosition.y);
+		const bool on = key.special == KbShift && (KbShifted || KbShiftLocked);
+		FillRect(out, key.rect.x, key.rect.y, key.rect.w, key.rect.h, over ? hover : (on ? lit : black));
+		UnsafeDrawBorder2px(out, MakeRectangle(key.rect), frame);
+		std::string label;
+		UiFlags size = UiFlags::FontSize24;
+		switch (key.special) {
+		case KbChar:
+			label = std::string(1, upper ? key.ch : static_cast<char>(std::tolower(static_cast<unsigned char>(key.ch))));
+			break;
+		case KbShift:
+			label = questvr::Text(KbShiftLocked ? "MAIÚSC" : "Maiúsc");
+			size = UiFlags::FontSize12;
+			break;
+		case KbSpace:
+			label = questvr::Text("Espaço");
+			size = UiFlags::FontSize12;
+			break;
+		case KbBackspace:
+			label = questvr::Text("Apagar");
+			size = UiFlags::FontSize12;
+			break;
+		}
+		// Wide letters (W, M) may spill over the key's frame: no clipping.
+		Rectangle labelRect = MakeRectangle(key.rect);
+		labelRect.position.x -= 8;
+		labelRect.size.width += 16;
+		DrawString(out, label, labelRect,
+		    { size | UiFlags::AlignCenter | UiFlags::VerticalCenter | (over ? UiFlags::ColorUiGold : UiFlags::ColorUiSilver) });
+	}
+}
+
+/** @return true when the event belongs to the keyboard. */
+bool KbHandleEvent(const SDL_Event &event)
+{
+	if (!KbActive())
+		return false;
+	if (event.type != SDL_MOUSEBUTTONDOWN && event.type != SDL_MOUSEBUTTONUP)
+		return false;
+	if (event.button.button != SDL_BUTTON_LEFT)
+		return false;
+	const int x = event.button.x;
+	const int y = event.button.y;
+	if (!KbInside(KbArea(), x, y))
+		return false;
+	if (event.type == SDL_MOUSEBUTTONUP)
+		return true;
+	static uint32_t lastShiftTick = 0;
+	for (const KbKey &key : KbKeys()) {
+		if (!KbInside(key.rect, x, y))
+			continue;
+		switch (key.special) {
+		case KbChar: {
+			const char ch = KbUpper() ? key.ch : static_cast<char>(std::tolower(static_cast<unsigned char>(key.ch)));
+			UiTextInputState->type(string_view(&ch, 1));
+			KbShifted = false;
+		} break;
+		case KbSpace:
+			UiTextInputState->type(" ");
+			KbShifted = false;
+			break;
+		case KbBackspace:
+			UiTextInputState->backspace(false);
+			break;
+		case KbShift: {
+			// Tap: next letter in upper case; two quick taps: caps lock.
+			const uint32_t now = SDL_GetTicks();
+			if (KbShiftLocked) {
+				KbShiftLocked = false;
+				KbShifted = false;
+			} else if (KbShifted && now - lastShiftTick < 400) {
+				KbShiftLocked = true;
+			} else {
+				KbShifted = !KbShifted;
+			}
+			lastShiftTick = now;
+		} break;
+		}
+		UiPlayMoveSound();
+		return true;
+	}
+	return true;
+}
+
+} // namespace
+#endif
+
 void UiFocusNavigation(SDL_Event *event)
 {
 	switch (event->type) {
@@ -410,6 +601,11 @@ void UiFocusNavigation(SDL_Event *event)
 		mainmenu_restart_repintro();
 		break;
 	}
+
+#ifdef DEVILUTIONX_QUEST_VR
+	if (KbHandleEvent(*event))
+		return;
+#endif
 
 	bool menuActionHandled = false;
 	for (MenuAction menuAction : GetMenuActions(*event))
@@ -780,6 +976,9 @@ void UiPollAndRender(std::optional<tl::function_ref<bool(SDL_Event &)>> eventHan
 	}
 	HandleMenuAction(GetMenuHeldUpDownAction());
 	UiRenderListItems();
+#ifdef DEVILUTIONX_QUEST_VR
+	KbRender();
+#endif
 	DrawMouse();
 	UiFadeIn();
 

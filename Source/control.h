@@ -54,6 +54,8 @@ extern bool spselflag;
 const Rectangle &GetMainPanel();
 const Rectangle &GetLeftPanel();
 const Rectangle &GetRightPanel();
+/** The mouse is over this panel (diorama: only while pointing at the panel, not at the board). */
+bool PanelHit(const Rectangle &panel);
 bool IsLeftPanelOpen();
 bool IsRightPanelOpen();
 extern std::optional<OwnedSurface> pBtmBuff;
@@ -74,8 +76,19 @@ void ToggleCharPanel();
 /**
  * @brief Check if the UI can cover the game area entierly
  */
+#ifdef DEVILUTIONX_QUEST_VR
+namespace questvr {
+bool DioramaActive();
+} // namespace questvr
+#endif
+
 inline bool CanPanelsCoverView()
 {
+#ifdef DEVILUTIONX_QUEST_VR
+	// Diorama: the board is always shown whole; menus float on their own sheet.
+	if (questvr::DioramaActive())
+		return false;
+#endif
 	const Rectangle &mainPanel = GetMainPanel();
 	return GetScreenWidth() <= mainPanel.size.width && GetScreenHeight() <= SidePanelSize.height + mainPanel.size.height;
 }

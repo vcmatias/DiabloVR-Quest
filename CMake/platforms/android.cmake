@@ -29,3 +29,9 @@ set(UBSAN OFF)
 
 # Disable in-game options to exit the game.
 set(NOEXIT ON)
+
+# Meta Quest OpenXR front-end (virtual screen + Touch controllers).
+option(DEVILUTIONX_QUEST_VR "Build the Meta Quest OpenXR front-end" OFF)
+if(DEVILUTIONX_QUEST_VR)
+  add_compile_definitions(DEVILUTIONX_QUEST_VR)
+endif()

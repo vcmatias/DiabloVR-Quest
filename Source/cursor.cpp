@@ -487,17 +487,17 @@ void CheckCursMove()
 	if (DoomFlag) {
 		return;
 	}
-	if (invflag && GetRightPanel().contains(MousePosition)) {
+	if (invflag && PanelHit(GetRightPanel())) {
 		pcursinvitem = CheckInvHLight();
 		return;
 	}
-	if (IsStashOpen && GetLeftPanel().contains(MousePosition)) {
+	if (IsStashOpen && PanelHit(GetLeftPanel())) {
 		pcursstashitem = CheckStashHLight(MousePosition);
 	}
-	if (sbookflag && GetRightPanel().contains(MousePosition)) {
+	if (sbookflag && PanelHit(GetRightPanel())) {
 		return;
 	}
-	if (IsLeftPanelOpen() && GetLeftPanel().contains(MousePosition)) {
+	if (IsLeftPanelOpen() && PanelHit(GetLeftPanel())) {
 		return;
 	}
 

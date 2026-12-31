@@ -51,6 +51,17 @@
 #include "controls/touch/renderers.h"
 #endif
 
+#ifdef DEVILUTIONX_QUEST_VR
+#include <algorithm>
+#include <cstring>
+
+#include "engine/palette.h"
+#include "utils/paths.h"
+#include "engine/render/town_bake.hpp"
+#include "engine/render/dungeon_kit.hpp"
+#include "platform/android/quest_vr_diorama.h"
+#endif
+
 #ifdef _DEBUG
 #include "debug.h"
 #endif
@@ -93,6 +104,92 @@ std::unordered_multimap<Point, Missile *, PointHash> MissilesAtRenderingTile;
 /**
  * @brief Could the missile (at the next game tick) collide? This method is a simplified version of CheckMissileCol (for example without random).
  */
+#ifdef DEVILUTIONX_QUEST_VR
+/**
+ * Diorama with the board turned: the sprite of the animation's direction as
+ * seen from the viewer's side (k steps of 45 degrees), same frame.
+ */
+template <typename Sheets>
+std::optional<ClxSprite> TurnedFrom(const Sheets &sheets, ClxSpriteList current, int frame, int steps)
+{
+	for (int d = 0; d < 8; d++) {
+		const ClxSpriteList list = sheets[d];
+		if (list.data() != current.data())
+			continue;
+		const ClxSpriteList turned = sheets[((d - steps) % 8 + 8) % 8];
+		if (frame >= 0 && static_cast<unsigned>(frame) < turned.numSprites())
+			return turned[frame];
+		return std::nullopt;
+	}
+	return std::nullopt;
+}
+
+ClxSprite TurnedPlayerSprite(const Player &player)
+{
+	if (player.previewCelSprite)
+		return *player.previewCelSprite;
+	const ClxSprite sprite = player.AnimInfo.currentSprite();
+	if (!questvr::DioramaActive())
+		return sprite;
+	const int steps = questvr::BoardTurnSteps();
+	if (steps == 0 || !player.AnimInfo.sprites)
+		return sprite;
+	const int frame = player.AnimInfo.getFrameToUseForRendering();
+	for (const PlayerAnimationData &anim : player.AnimationData) {
+		if (!anim.sprites)
+			continue;
+		if (std::optional<ClxSprite> t = TurnedFrom(*anim.sprites, *player.AnimInfo.sprites, frame, steps))
+			return *t;
+	}
+	return sprite;
+}
+
+ClxSprite TurnedMonsterSprite(const Monster &monster)
+{
+	const ClxSprite sprite = monster.animInfo.currentSprite();
+	if (!questvr::DioramaActive())
+		return sprite;
+	const int steps = questvr::BoardTurnSteps();
+	if (steps == 0 || !monster.animInfo.sprites)
+		return sprite;
+	const int frame = monster.animInfo.getFrameToUseForRendering();
+	for (const AnimStruct &anim : monster.type().anims) {
+		if (!anim.sprites || !anim.sprites->isSheet())
+			continue;
+		if (std::optional<ClxSprite> t = TurnedFrom(anim.sprites->sheet(), *monster.animInfo.sprites, frame, steps))
+			return *t;
+	}
+	return sprite;
+}
+
+/** Diorama: the tile has wall art on levels 1-2 of the given column (0 left, 1 right). */
+bool TallSide(Point p, int side)
+{
+	if (p.x < 0 || p.y < 0 || p.x >= MAXDUNX || p.y >= MAXDUNY)
+		return false;
+	const MICROS &m = DPieceMicros[dPiece[p.x][p.y]];
+	return LevelCelBlock { m.mt[2 + side] }.hasValue() || LevelCelBlock { m.mt[4 + side] }.hasValue();
+}
+
+/**
+ * Diorama mode: draws a unit into the standee atlas instead of the view.
+ * `draw(surface, position)` is called twice (two atlases, transparency trick).
+ * Returns true when the unit was diverted.
+ */
+template <typename DrawFn>
+bool DrawAsStandee(Point renderPos, ClxSprite sprite, DrawFn &&draw, int kind = questvr::KindBillboard)
+{
+	if (!questvr::DioramaActive())
+		return false;
+	questvr::StandeeTarget target;
+	if (questvr::BeginStandee(renderPos, sprite.width(), sprite.height(), target, kind)) {
+		draw(target.a, target.position);
+		draw(target.b, target.position);
+	}
+	return true;
+}
+#endif
+
 bool CouldMissileCollide(Point tile, bool checkPlayerAndMonster)
 {
 	if (!InDungeonBounds(tile))
@@ -313,6 +410,35 @@ void DrawCursor(const Surface &out)
 	DrawSoftwareCursor(out, cursPosition + Displacement { 0, cursSize.height - 1 }, pcurs);
 }
 
+#ifdef DEVILUTIONX_QUEST_VR
+/** Diorama: puts the hand (or the held item) on the board instead of the menu sheet. */
+bool DrawBoardCursor(const Surface &out)
+{
+	const int target = questvr::PointerTarget();
+	const bool overKey = MousePosition.y >= 0 && MousePosition.y < gnViewportHeight && MousePosition.x >= 0
+	    && MousePosition.x < gnScreenWidth && out[MousePosition] == questvr::DioramaKeyIndex;
+	if (target == 2 || (target == 0 && !overKey))
+		return false;
+	if (MousePosition.y >= gnViewportHeight)
+		return false;
+	DrawnCursor &cursor = GetDrawnCursor();
+	cursor.rect.size = { 0, 0 };
+	if (pcurs <= CURSOR_NONE || !ShouldShowCursor())
+		return true;
+	const Size cursSize = GetInvItemSize(pcurs);
+	if (cursSize.width == 0 || cursSize.height == 0)
+		return true;
+	const Displacement offset = !MyPlayer->HoldItem.isEmpty() ? Displacement { cursSize / 2 } : Displacement { 0 };
+	const Point topLeft = MousePosition - offset;
+	questvr::StandeeTarget t;
+	if (questvr::BeginOverlay(topLeft, cursSize.width, cursSize.height, t)) {
+		DrawSoftwareCursor(t.a, t.position, pcurs);
+		DrawSoftwareCursor(t.b, t.position, pcurs);
+	}
+	return true;
+}
+#endif
+
 /**
  * @brief Render a missile sprite
  * @param out Output buffer
@@ -327,6 +453,18 @@ void DrawMissilePrivate(const Surface &out, const Missile &missile, Point target
 
 	const Point missileRenderPosition { targetBufferPosition + missile.position.offsetForRendering - Displacement { missile._miAnimWidth2, 0 } };
 	const ClxSprite sprite = (*missile._miAnimData)[missile._miAnimFrame - 1];
+#ifdef DEVILUTIONX_QUEST_VR
+	if (DrawAsStandee(missileRenderPosition, sprite, [&](const Surface &dst, Point pos) {
+		    if (missile._miUniqTrans != 0)
+			    ClxDrawTRN(dst, pos, sprite, Monsters[missile._misource].uniqueMonsterTRN.get());
+		    else if (missile._miLightFlag)
+			    ClxDrawLight(dst, pos, sprite, lightTableIndex);
+		    else
+			    ClxDraw(dst, pos, sprite);
+	    },
+	        questvr::KindMissile))
+		return;
+#endif
 	if (missile._miUniqTrans != 0)
 		ClxDrawTRN(out, missileRenderPosition, sprite, Monsters[missile._misource].uniqueMonsterTRN.get());
 	else if (missile._miLightFlag)
@@ -364,7 +502,7 @@ void DrawMonster(const Surface &out, Point tilePosition, Point targetBufferPosit
 		return;
 	}
 
-	const ClxSprite sprite = monster.animInfo.currentSprite();
+	const ClxSprite sprite = TurnedMonsterSprite(monster);
 
 	if (!IsTileLit(tilePosition)) {
 		ClxDrawTRN(out, targetBufferPosition, sprite, GetInfravisionTRN());
@@ -433,7 +571,7 @@ void DrawPlayer(const Surface &out, const Player &player, Point tilePosition, Po
 		return;
 	}
 
-	const ClxSprite sprite = player.previewCelSprite ? *player.previewCelSprite : player.AnimInfo.currentSprite();
+	const ClxSprite sprite = TurnedPlayerSprite(player);
 
 	Point spriteBufferPosition = targetBufferPosition - Displacement { CalculateWidth2(sprite.width()), 0 };
 
@@ -515,6 +653,20 @@ void DrawObject(const Surface &out, Point tilePosition, Point targetBufferPositi
 		screenPosition -= worldOffset.worldToScreen();
 	}
 
+#ifdef DEVILUTIONX_QUEST_VR
+	// Doors are part of the 3D pieces.
+	if (questvr::DioramaActive() && objectToDraw.isDoor() && IsDungeonKitTile(objectToDraw.position))
+		return;
+	if (DrawAsStandee(screenPosition, sprite, [&](const Surface &dst, Point pos) {
+		    if (&objectToDraw == ObjectUnderCursor)
+			    ClxDrawOutlineSkipColorZero(dst, 194, pos, sprite);
+		    if (objectToDraw.applyLighting)
+			    ClxDrawLight(dst, pos, sprite, LightTableIndex);
+		    else
+			    ClxDraw(dst, pos, sprite);
+	    }, questvr::KindObject))
+		return;
+#endif
 	if (&objectToDraw == ObjectUnderCursor) {
 		ClxDrawOutlineSkipColorZero(out, 194, screenPosition, sprite);
 	}
@@ -550,6 +702,13 @@ void DrawCell(const Surface &out, Point tilePosition, Point targetBufferPosition
 		transparency = false;
 #endif
 	const bool foliage = !TileHasAny(levelPieceId, TileProperties::Solid);
+#ifdef DEVILUTIONX_QUEST_VR
+	if (questvr::DioramaActive()) {
+		// Walls are paper cards in the diorama: they always stay solid (the
+		// see-through effect near the hero left holes in roofs, pillars and arches).
+		transparency = false;
+	}
+#endif
 
 	const auto getFirstTileMaskLeft = [=](TileType tile) -> MaskType {
 		if (transparency) {
@@ -589,6 +748,142 @@ void DrawCell(const Surface &out, Point tilePosition, Point targetBufferPosition
 		return MaskType::Solid;
 	};
 
+#ifdef DEVILUTIONX_QUEST_VR
+	if (questvr::DioramaActive()) {
+		// Columns with upper levels become upright wall cards; their first
+		// level is also printed on the board (it holds the floor triangle).
+		questvr::NoteTilePosition(tilePosition, targetBufferPosition);
+		questvr::SetCardLight(LightTableIndex);
+		for (int side = 0; side < 2; side++) {
+			int top = -1;
+			for (uint_fast8_t i = 2 + side; i < MicroTileLen; i += 2) {
+				if (LevelCelBlock { pMap->mt[i] }.hasValue())
+					top = i / 2;
+			}
+			const Point columnPos = targetBufferPosition + Displacement { side * (TILE_WIDTH / 2), 0 };
+			const LevelCelBlock first { pMap->mt[side] };
+			const TileType firstType = first.type();
+			const MaskType firstMask = side == 0 ? getFirstTileMaskLeft(firstType) : getFirstTileMaskRight(firstType);
+			const bool drawFirst = first.hasValue()
+			    && (side == 0 ? (firstMask != MaskType::LeftFoliage || firstType == TileType::TransparentSquare)
+			                  : ((transparency || !foliage || firstType == TileType::TransparentSquare) && (firstMask != MaskType::RightFoliage || firstType == TileType::TransparentSquare)));
+			auto drawColumn = [&](const Surface &dst, Point pos, int levels) {
+				if (drawFirst)
+					RenderTile(dst, pos, first, firstMask, tbl);
+				for (int level = 1; level < levels; level++) {
+					const LevelCelBlock block { pMap->mt[level * 2 + side] };
+					if (block.hasValue())
+						RenderTile(dst, pos - Displacement { 0, level * TILE_HEIGHT }, block, transparency ? MaskType::Transparent : MaskType::Solid, tbl);
+				}
+			};
+			// Straight wall lines (cathedral, catacombs): a column whose own side has
+			// no wall but whose tile sits in a straight wall running the other way
+			// puts its card on that line (kinds 13 / 14), so the wall stays one
+			// straight sheet instead of a zigzag of half cards.
+			int lineKind = -1;
+			if (leveltype == DTYPE_CATHEDRAL || leveltype == DTYPE_CATACOMBS) {
+				const bool nwLine = TallSide(tilePosition, 0) && TallSide(tilePosition + Displacement { 0, -1 }, 0) && TallSide(tilePosition + Displacement { 0, 1 }, 0);
+				const bool neLine = TallSide(tilePosition, 1) && TallSide(tilePosition + Displacement { -1, 0 }, 1) && TallSide(tilePosition + Displacement { 1, 0 }, 1);
+				if (side == 0 && neLine && !nwLine)
+					lineKind = questvr::KindNeLineLeft;
+				else if (side == 1 && nwLine && !neLine)
+					lineKind = questvr::KindNwLineRight;
+			}
+			const bool onLine = lineKind >= 0;
+			// Only floor stays printed on the board: the part of the first level
+			// above the tile's back edge (or above the wall line) goes on the card.
+			auto printFloor = [&]() {
+				if (!drawFirst)
+					return;
+				const Rectangle block { columnPos - Displacement { 0, TILE_HEIGHT - 1 }, Size { TILE_WIDTH / 2, TILE_HEIGHT } };
+				uint8_t saved[TILE_HEIGHT][TILE_WIDTH / 2];
+				for (int y = 0; y < TILE_HEIGHT; y++)
+					for (int x = 0; x < TILE_WIDTH / 2; x++) {
+						const Point p = block.position + Displacement { x, y };
+						saved[y][x] = out.InBounds(p) ? out[p] : 0;
+					}
+				RenderTile(out, columnPos, first, firstMask, tbl);
+				for (int y = 0; y < TILE_HEIGHT; y++) {
+					for (int x = 0; x < TILE_WIDTH / 2; x++) {
+						// Edge height above the column bottom: NW edge rises 16->32, NE edge falls 32->16;
+						// a wall line 32 px further back: 48->32 (left) or 32->48 (right).
+						const int edge = onLine ? (side == 0 ? 48 - x / 2 : 32 + x / 2) : (side == 0 ? 16 + x / 2 : 32 - x / 2);
+						const int above = TILE_HEIGHT - 1 - y; // rows above the bottom
+						const Point p = block.position + Displacement { x, y };
+						if (above >= edge && out.InBounds(p))
+							out[p] = saved[y][x];
+					}
+				}
+			};
+			// Town buildings with a 3D model: only their floor stays on the board.
+			if (leveltype == DTYPE_TOWN && questvr::IsTownModelTile(tilePosition)) {
+				printFloor();
+				continue;
+			}
+			// Dungeon pieces in 3D: the same.
+			if (leveltype != DTYPE_TOWN && IsDungeonKitTile(tilePosition)) {
+				printFloor();
+				PatchStairFloor(out, tilePosition, targetBufferPosition);
+				continue;
+			}
+			// Rib cages, altars, cave formations: one standing picture each.
+			if (leveltype != DTYPE_TOWN && DrawDungeonScenery(out, tilePosition, targetBufferPosition, printFloor))
+				continue;
+			// Hell: the plate on top of the big rib cages is drawn as floor pieces;
+			// it lies raised at the height of the ribs.
+			if (top < 1 && leveltype == DTYPE_HELL && levelPieceId >= 101 && levelPieceId <= 112 && LightTableIndex < LightsMax && first.hasValue()) {
+				questvr::StandeeTarget target;
+				if (questvr::BeginWallColumn(columnPos, TILE_HEIGHT, side + 1, target, 3 * TILE_HEIGHT, true)) {
+					RenderTile(target.a, target.position, first, firstMask, tbl);
+					RenderTile(target.b, target.position, first, firstMask, tbl);
+					continue;
+				}
+			}
+			// Fully dark tiles stay black on the board (no black cards in the void).
+			if (top < 1 || LightTableIndex >= LightsMax) {
+				if (top < 1)
+					drawColumn(out, columnPos, 1);
+				else
+					printFloor();
+				continue;
+			}
+			const int levels = top + 1;
+			questvr::StandeeTarget target;
+			// Dungeon pieces floating above an empty first level may be the flat top
+			// of a rock mass (catacombs, caves, hell): those lie at wall height.
+			if (leveltype != DTYPE_TOWN && top >= 2 && !LevelCelBlock { pMap->mt[2 + side] }.hasValue()
+			    && questvr::BeginWallColumn(columnPos, levels * TILE_HEIGHT, side + 1, target, 0, true)) {
+				for (int level = 1; level < levels; level++) {
+					const LevelCelBlock block { pMap->mt[level * 2 + side] };
+					if (!block.hasValue())
+						continue;
+					RenderTile(target.a, target.position - Displacement { 0, level * TILE_HEIGHT }, block, MaskType::Solid, tbl);
+					RenderTile(target.b, target.position - Displacement { 0, level * TILE_HEIGHT }, block, MaskType::Solid, tbl);
+				}
+				if (questvr::LooksLikeFlatTop(target, side)) {
+					printFloor();
+					continue;
+				}
+				questvr::DropLastStandee(); // e.g. the top of an arch: an upright card below
+			}
+			// Caves and hell: solid tiles are organic rock filling the whole diamond,
+			// so their card stands on the front edge and carries the first level too.
+			// Cathedral and catacomb pillars (a see-through first piece under a column)
+			// stand on the front edge too, base included, unless they are part of a
+			// wall line. Everything else in town (trees, walls, fences) is a back card.
+			const bool pillar = (leveltype == DTYPE_CATHEDRAL || leveltype == DTYPE_CATACOMBS) && !onLine && first.hasValue() && first.type() == TileType::TransparentSquare;
+			const bool front = pillar || (!foliage && (leveltype == DTYPE_CAVES || leveltype == DTYPE_HELL));
+			if (!front)
+				printFloor();
+			if (questvr::BeginWallColumn(columnPos, levels * TILE_HEIGHT, side + 1, target, 0, false, front, lineKind)) {
+				drawColumn(target.a, target.position, levels);
+				drawColumn(target.b, target.position, levels);
+				questvr::RememberCard(tilePosition, side, target);
+			}
+		}
+		return;
+	}
+#endif
 	// The first micro tile may be rendered with a foliage mask.
 	// Only `TransparentSquare` tiles are rendered when `foliage` is true.
 	{
@@ -694,6 +989,17 @@ void DrawItem(const Surface &out, Point tilePosition, Point targetBufferPosition
 	const ClxSprite sprite = item.AnimInfo.currentSprite();
 	int px = targetBufferPosition.x - CalculateWidth2(sprite.width());
 	const Point position { px, targetBufferPosition.y };
+#ifdef DEVILUTIONX_QUEST_VR
+	if (DrawAsStandee(position, sprite, [&](const Surface &dst, Point pos) {
+		    if (stextflag == TalkID::None && (bItem - 1 == pcursitem || AutoMapShowItems))
+			    ClxDrawOutlineSkipColorZero(dst, GetOutlineColor(item, false), pos, sprite);
+		    ClxDrawLight(dst, pos, sprite, LightTableIndex);
+	    }, questvr::KindItem)) {
+		if (item.AnimInfo.isLastFrame() || item._iCurs == ICURS_MAGIC_ROCK)
+			AddItemToLabelQueue(bItem - 1, position);
+		return;
+	}
+#endif
 	if (stextflag == TalkID::None && (bItem - 1 == pcursitem || AutoMapShowItems)) {
 		ClxDrawOutlineSkipColorZero(out, GetOutlineColor(item, false), position, sprite);
 	}
@@ -721,6 +1027,14 @@ void DrawMonsterHelper(const Surface &out, Point tilePosition, Point targetBuffe
 		int px = targetBufferPosition.x - CalculateWidth2(towner._tAnimWidth);
 		const Point position { px, targetBufferPosition.y };
 		const ClxSprite sprite = towner.currentSprite();
+#ifdef DEVILUTIONX_QUEST_VR
+		if (DrawAsStandee(position, sprite, [&](const Surface &dst, Point pos) {
+			    if (mi == pcursmonst)
+				    ClxDrawOutlineSkipColorZero(dst, 166, pos, sprite);
+			    ClxDraw(dst, pos, sprite);
+		    }))
+			return;
+#endif
 		if (mi == pcursmonst) {
 			ClxDrawOutlineSkipColorZero(out, 166, position, sprite);
 		}
@@ -741,7 +1055,7 @@ void DrawMonsterHelper(const Surface &out, Point tilePosition, Point targetBuffe
 		return;
 	}
 
-	const ClxSprite sprite = monster.animInfo.currentSprite();
+	const ClxSprite sprite = TurnedMonsterSprite(monster);
 
 	Displacement offset = {};
 	if (monster.isWalking()) {
@@ -758,6 +1072,14 @@ void DrawMonsterHelper(const Surface &out, Point tilePosition, Point targetBuffe
 	}
 
 	const Point monsterRenderPosition { targetBufferPosition + offset - Displacement { CalculateWidth2(sprite.width()), 0 } };
+#ifdef DEVILUTIONX_QUEST_VR
+	if (DrawAsStandee(monsterRenderPosition, sprite, [&](const Surface &dst, Point pos) {
+		    if (mi == pcursmonst)
+			    ClxDrawOutlineSkipColorZero(dst, 233, pos, sprite);
+		    DrawMonster(dst, tilePosition, pos, monster);
+	    }))
+		return;
+#endif
 	if (mi == pcursmonst) {
 		ClxDrawOutlineSkipColorZero(out, 233, monsterRenderPosition, sprite);
 	}
@@ -780,6 +1102,19 @@ void DrawPlayerHelper(const Surface &out, const Player &player, Point tilePositi
 
 	const Point playerRenderPosition { targetBufferPosition + offset };
 
+#ifdef DEVILUTIONX_QUEST_VR
+	{
+		const ClxSprite sprite = TurnedPlayerSprite(player);
+		const Displacement width2 { CalculateWidth2(sprite.width()), 0 };
+		if (DrawAsStandee(playerRenderPosition - width2, sprite, [&](const Surface &dst, Point pos) {
+			    DrawPlayer(dst, player, tilePosition, pos + width2);
+		    })) {
+			if (&player == MyPlayer)
+				questvr::MarkHero(playerRenderPosition - width2, sprite.width(), sprite.height());
+			return;
+		}
+	}
+#endif
 	DrawPlayer(out, player, tilePosition, playerRenderPosition);
 }
 
@@ -844,6 +1179,33 @@ void DrawDungeon(const Surface &out, Point tilePosition, Point targetBufferPosit
 
 	if (leveltype != DTYPE_TOWN) {
 		char bArch = dSpecial[tilePosition.x][tilePosition.y];
+#ifdef DEVILUTIONX_QUEST_VR
+		if (bArch != 0 && questvr::DioramaActive()) {
+			// Arches and grates belong to the wall cards of this tile (the 3D pieces
+			// have their own).
+			if (LightTableIndex < LightsMax && !DungeonKitActive()) {
+				const ClxSprite sprite = (*pSpecialCels)[bArch - 1];
+				const bool transparency = false; // cards are always solid
+				for (int side = 0; side < 2; side++) {
+					questvr::StandeeTarget card;
+					if (!questvr::FindCard(tilePosition, side, card)) {
+						const int height = std::max(TILE_HEIGHT, (static_cast<int>(sprite.height()) + TILE_HEIGHT - 1) / TILE_HEIGHT * TILE_HEIGHT);
+						if (!questvr::BeginWallColumn(targetBufferPosition + Displacement { side * (TILE_WIDTH / 2), 0 }, height, side + 1, card))
+							continue;
+						questvr::RememberCard(tilePosition, side, card);
+					}
+					const Point pos = card.position - Displacement { side * (TILE_WIDTH / 2), 0 };
+					for (const Surface *dst : { &card.a, &card.b }) {
+						if (transparency)
+							ClxDrawLightBlended(*dst, pos, sprite, LightTableIndex);
+						else
+							ClxDrawLight(*dst, pos, sprite, LightTableIndex);
+					}
+				}
+			}
+			bArch = 0;
+		}
+#endif
 		if (bArch != 0) {
 			bool transparency = TransList[bMap];
 #ifdef _DEBUG
@@ -862,6 +1224,27 @@ void DrawDungeon(const Surface &out, Point tilePosition, Point targetBufferPosit
 		// This could probably have been better solved by sprites in screen space.
 		if (tilePosition.x > 0 && tilePosition.y > 0 && targetBufferPosition.y > TILE_HEIGHT) {
 			char bArch = dSpecial[tilePosition.x - 1][tilePosition.y - 1];
+#ifdef DEVILUTIONX_QUEST_VR
+			if (bArch != 0 && questvr::DioramaActive()) {
+				// Tree crowns belong to the upright cards of the tile they hang over.
+				const ClxSprite sprite = (*pSpecialCels)[bArch - 1];
+				const Point treeTile = tilePosition - Displacement { 1, 1 };
+				const Point treePos = targetBufferPosition + Displacement { 0, -TILE_HEIGHT };
+				for (int side = 0; side < 2; side++) {
+					questvr::StandeeTarget card;
+					if (!questvr::FindCard(treeTile, side, card)) {
+						const int height = std::max(TILE_HEIGHT, (static_cast<int>(sprite.height()) + TILE_HEIGHT - 1) / TILE_HEIGHT * TILE_HEIGHT);
+						if (!questvr::BeginWallColumn(treePos + Displacement { side * (TILE_WIDTH / 2), 0 }, height, side + 1, card))
+							continue;
+						questvr::RememberCard(treeTile, side, card);
+					}
+					const Point pos = card.position - Displacement { side * (TILE_WIDTH / 2), 0 };
+					ClxDraw(card.a, pos, sprite);
+					ClxDraw(card.b, pos, sprite);
+				}
+				bArch = 0;
+			}
+#endif
 			if (bArch != 0) {
 				ClxDraw(out, targetBufferPosition + Displacement { 0, -TILE_HEIGHT }, (*pSpecialCels)[bArch - 1]);
 			}
@@ -1038,7 +1421,12 @@ void CalcFirstTilePosition(Point &position, Displacement &offset)
 	position += tileShift;
 
 	// Skip rendering parts covered by the panels
-	if (CanPanelsCoverView() && (IsLeftPanelOpen() || IsRightPanelOpen())) {
+	bool panelsCoverView = CanPanelsCoverView();
+#ifdef DEVILUTIONX_QUEST_VR
+	if (questvr::DioramaActive())
+		panelsCoverView = false; // the board is shown whole; panels float elsewhere
+#endif
+	if (panelsCoverView && (IsLeftPanelOpen() || IsRightPanelOpen())) {
 		int multiplier = (*sgOptions.Graphics.zoom) ? 1 : 2;
 		position += Displacement(Direction::East) * multiplier;
 		offset.deltaX += -TILE_WIDTH * multiplier / 2 / 2;
@@ -1152,6 +1540,323 @@ void DrawGame(const Surface &fullOut, Point position, Displacement offset)
 #endif
 }
 
+#ifdef DEVILUTIONX_QUEST_VR
+#include "engine/render/town_models.inc"
+
+bool TownMeshBuilt = false;
+
+/**
+ * Diorama, town: the buildings become 3D models (Brutal Diablo's Tristram)
+ * painted with the game's own picture of them. Each building's columns are
+ * drawn once into an atlas, in the game's drawing order, and the model's
+ * points look up their colour there the way the game's camera sees them.
+ */
+void BuildTownMesh()
+{
+	// The town never changes: build (and bake) once per run.
+	static std::shared_ptr<const questvr::TownMesh> cachedMesh;
+	static std::vector<uint8_t> cachedOwner;
+	if (cachedMesh != nullptr) {
+		questvr::SetTownModel(cachedMesh, cachedOwner);
+		return;
+	}
+	constexpr int N = 112;
+	const uint32_t buildStart = SDL_GetTicks();
+	auto mesh = std::make_shared<questvr::TownMesh>();
+	std::vector<uint8_t> owner(N * N, 0);
+	const int levels = MicroTileLen / 2;
+	const uint8_t *tbl = LightTables[0].data();
+	auto hasUpper = [&](Point t) {
+		const MICROS &m = DPieceMicros[dPiece[t.x][t.y]];
+		for (int i = 2; i < MicroTileLen; i++)
+			if (LevelCelBlock { m.mt[i] }.hasValue())
+				return true;
+		return false;
+	};
+	struct Pic {
+		int x0, y0, w, h; // map pixels
+		int ax, ay;       // place in the atlas
+		std::vector<uint8_t> a, b;
+	};
+	std::vector<Pic> pics;
+	int house = 0;
+	for (const TownModel &model : kTownModels) {
+		// The building's tiles: those in its rectangles with something standing on them.
+		std::vector<Point> tiles;
+		// Baked buildings: the picture also holds the low tiles under the model
+		// (walkable ground around it stays out).
+		std::vector<uint8_t> under;
+		if (model.bake != 0) {
+			under.assign(N * N, 0);
+			for (int i = 0; i < model.count; i++) {
+				const auto &v = model.tris[i].v;
+				const float minX = std::min({ v[0][0], v[1][0], v[2][0] }), maxX = std::max({ v[0][0], v[1][0], v[2][0] });
+				const float minY = std::min({ v[0][1], v[1][1], v[2][1] }), maxY = std::max({ v[0][1], v[1][1], v[2][1] });
+				const float area = (v[1][0] - v[0][0]) * (v[2][1] - v[0][1]) - (v[1][1] - v[0][1]) * (v[2][0] - v[0][0]);
+				for (int x = std::max(0, static_cast<int>(std::floor(minX))); x <= std::min(N - 1, static_cast<int>(std::floor(maxX))); x++) {
+					for (int y = std::max(0, static_cast<int>(std::floor(minY))); y <= std::min(N - 1, static_cast<int>(std::floor(maxY))); y++) {
+						bool hit = false;
+						for (int k = 0; k < 9 && !hit; k++) {
+							const float px = x + 0.15F + 0.35F * (k % 3), py = y + 0.15F + 0.35F * (k / 3);
+							if (std::fabs(area) < 1e-6F) {
+								hit = px >= minX && px <= maxX && py >= minY && py <= maxY;
+								continue;
+							}
+							const float w0 = ((v[1][0] - px) * (v[2][1] - py) - (v[1][1] - py) * (v[2][0] - px)) / area;
+							const float w1 = ((v[2][0] - px) * (v[0][1] - py) - (v[2][1] - py) * (v[0][0] - px)) / area;
+							hit = w0 >= 0 && w1 >= 0 && w0 + w1 <= 1;
+						}
+						if (hit)
+							under[x * N + y] = 1;
+					}
+				}
+			}
+		}
+		auto take = [&](int x0, int y0, int x1, int y1) {
+			for (int x = std::max(0, x0); x <= std::min(N - 1, x1); x++)
+				for (int y = std::max(0, y0); y <= std::min(N - 1, y1); y++) {
+					const bool free = owner[x * N + y] == 0;
+					if (free && hasUpper({ x, y }))
+						owner[x * N + y] = static_cast<uint8_t>(house + 1);
+					if (!free)
+						continue;
+					// Baked buildings: low tiles under the model too (inside a house
+					// the roof is drawn on the floor pieces).
+					if (hasUpper({ x, y }) || (model.bake != 0 && under[x * N + y] != 0))
+						tiles.push_back({ x, y });
+				}
+		};
+		take(model.ex0, model.ey0, model.ex1, model.ey1);
+		if (model.fx0 >= 0)
+			take(model.fx0, model.fy0, model.fx1, model.fy1);
+		// The picture's extent: the tiles' columns and the model as the game's camera sees it.
+		int px0 = 1 << 20, py0 = 1 << 20, px1 = -(1 << 20), py1 = -(1 << 20);
+		for (Point t : tiles) {
+			const int col = 32 * (t.x - t.y), bottom = 16 * (t.x + t.y) + 32;
+			px0 = std::min(px0, col - 32);
+			px1 = std::max(px1, col + 32);
+			py0 = std::min(py0, bottom - levels * TILE_HEIGHT);
+			py1 = std::max(py1, bottom);
+		}
+		for (int i = 0; i < model.count; i++)
+			for (const float *v : model.tris[i].v) {
+				const float col = 32.0f * (v[0] - v[1]), row = 16.0f * (v[0] + v[1]) - v[2];
+				px0 = std::min(px0, static_cast<int>(std::floor(col)) - 2);
+				px1 = std::max(px1, static_cast<int>(std::ceil(col)) + 2);
+				py0 = std::min(py0, static_cast<int>(std::floor(row)) - 2);
+				py1 = std::max(py1, static_cast<int>(std::ceil(row)) + 2);
+			}
+		Pic pic {};
+		pic.x0 = px0;
+		pic.y0 = py0;
+		pic.w = std::max(1, px1 - px0);
+		pic.h = std::max(1, py1 - py0);
+		pic.a.assign(static_cast<size_t>(pic.w) * pic.h, 0);
+		pic.b.assign(static_cast<size_t>(pic.w) * pic.h, 255);
+		// Draw the columns as the game does: rows back to front.
+		std::sort(tiles.begin(), tiles.end(), [](Point l, Point r) { return l.x + l.y != r.x + r.y ? l.x + l.y < r.x + r.y : l.x < r.x; });
+		SDL_Surface *sa = SDL_CreateRGBSurfaceWithFormatFrom(pic.a.data(), pic.w, pic.h, 8, pic.w, SDL_PIXELFORMAT_INDEX8);
+		SDL_Surface *sb = SDL_CreateRGBSurfaceWithFormatFrom(pic.b.data(), pic.w, pic.h, 8, pic.w, SDL_PIXELFORMAT_INDEX8);
+		if (sa != nullptr && sb != nullptr) {
+			const Surface da { sa }, db { sb };
+			for (Point t : tiles) {
+				const MICROS &m = DPieceMicros[dPiece[t.x][t.y]];
+				const Point bottomLeft { 32 * (t.x - t.y) - 32 - pic.x0, 16 * (t.x + t.y) + 32 - pic.y0 };
+				for (int side = 0; side < 2; side++) {
+					const Point pos = bottomLeft + Displacement { side * (TILE_WIDTH / 2), 0 };
+					for (int level = 0; level < levels; level++) {
+						const LevelCelBlock block { m.mt[level * 2 + side] };
+						if (!block.hasValue())
+							continue;
+						const Point p = pos - Displacement { 0, level * TILE_HEIGHT };
+						RenderTile(da, p, block, MaskType::Solid, tbl);
+						RenderTile(db, p, block, MaskType::Solid, tbl);
+					}
+				}
+			}
+		}
+		SDL_FreeSurface(sa);
+		SDL_FreeSurface(sb);
+		pics.push_back(std::move(pic));
+		house++;
+	}
+	// Pack the pictures into one atlas (shelves).
+	constexpr int AtlasW = 4096;
+	int shelfX = 0, shelfY = 0, shelfH = 0;
+	for (Pic &pic : pics) {
+		if (shelfX + pic.w > AtlasW) {
+			shelfX = 0;
+			shelfY += shelfH;
+			shelfH = 0;
+		}
+		pic.ax = shelfX;
+		pic.ay = shelfY;
+		shelfX += pic.w + 2;
+		shelfH = std::max(shelfH, pic.h + 2);
+	}
+	mesh->atlasW = AtlasW;
+	mesh->atlasH = shelfY + shelfH;
+	mesh->atlas.assign(static_cast<size_t>(mesh->atlasW) * mesh->atlasH * 2, 0);
+	for (const Pic &pic : pics) {
+		for (int y = 0; y < pic.h; y++) {
+			for (int x = 0; x < pic.w; x++) {
+				const size_t i = static_cast<size_t>(y) * pic.w + x;
+				uint8_t *dst = &mesh->atlas[(static_cast<size_t>(pic.ay + y) * mesh->atlasW + pic.ax + x) * 2];
+				dst[0] = pic.a[i];
+				dst[1] = pic.a[i] == pic.b[i] ? 255 : 0;
+			}
+		}
+	}
+	// Bake the models' textures (all but the forge) under the pictures.
+	std::vector<std::vector<float>> bakedUv(pics.size());
+	{
+		std::vector<uint8_t> baked;
+		const int bakeStart = mesh->atlasH;
+		int bakeY = bakeStart;
+		baked.assign(static_cast<size_t>(mesh->atlasW) * bakeY * 2, 0);
+		house = 0;
+		for (const TownModel &model : kTownModels) {
+			if (model.bake != 0) {
+				const Pic &pic = pics[house];
+				std::vector<float> pos(static_cast<size_t>(model.count) * 9), nrm(static_cast<size_t>(model.count) * 3);
+				std::vector<uint16_t> part(model.count);
+				std::vector<uint8_t> cls(model.count), mask(pic.a.size());
+				for (int i = 0; i < model.count; i++) {
+					const TownModelTri &t = model.tris[i];
+					for (int k = 0; k < 3; k++)
+						for (int c = 0; c < 3; c++)
+							pos[static_cast<size_t>(i) * 9 + k * 3 + c] = t.v[k][c];
+					for (int c = 0; c < 3; c++)
+						nrm[static_cast<size_t>(i) * 3 + c] = t.n[c];
+					part[i] = t.part;
+					cls[i] = t.cls;
+				}
+				for (size_t i = 0; i < mask.size(); i++)
+					mask[i] = pic.a[i] == pic.b[i] ? 255 : 0;
+				TownBakeInput in {};
+				in.triCount = model.count;
+				in.pos = pos.data();
+				in.normal = nrm.data();
+				in.part = part.data();
+				in.cls = cls.data();
+				in.paintIndex = pic.a.data();
+				in.paintMask = mask.data();
+				in.paintW = pic.w;
+				in.paintH = pic.h;
+				in.paintX0 = pic.x0;
+				in.paintY0 = pic.y0;
+				in.darken = nullptr;
+				in.texelsPerTile = 32.0F;
+				bakedUv[house].resize(static_cast<size_t>(model.count) * 6);
+				bakeY = TownBake(in, mesh->atlasW, bakeY, baked, bakedUv[house].data());
+			}
+			house++;
+		}
+		if (bakeY > bakeStart) {
+			std::copy(mesh->atlas.begin(), mesh->atlas.end(), baked.begin());
+			mesh->atlas = std::move(baked);
+			mesh->atlasH = bakeY;
+		}
+	}
+	// The models' triangles.
+	house = 0;
+	for (const TownModel &model : kTownModels) {
+		const Pic &pic = pics[house];
+		const float ox = static_cast<float>(pic.ax - pic.x0), oy = static_cast<float>(pic.ay - pic.y0);
+		float fx0 = 1e9f, fy0 = 1e9f, fx1 = -1e9f, fy1 = -1e9f, top = 0;
+		const std::vector<float> &uv = bakedUv[house];
+		for (int i = 0; i < model.count; i++) {
+			const TownModelTri &t = model.tris[i];
+			for (int k = 0; k < 3; k++) {
+				const float *v = t.v[k];
+				const float col = 32.0f * (v[0] - v[1]), row = 16.0f * (v[0] + v[1]);
+				mesh->indices.push_back(static_cast<uint32_t>(mesh->vertices.size() / 8));
+				const bool baked = !uv.empty();
+				const float vert[8] = {
+					col, row, v[2], static_cast<float>(t.seen + 2 * house),
+					baked ? uv[static_cast<size_t>(i) * 6 + k * 2] : 32.0f * (v[3] - v[4]) + ox,
+					baked ? uv[static_cast<size_t>(i) * 6 + k * 2 + 1] : 16.0f * (v[3] + v[4]) - v[5] + oy,
+					col + ox, row - v[2] + oy,
+				};
+				mesh->vertices.insert(mesh->vertices.end(), vert, vert + 8);
+				fx0 = std::min(fx0, col);
+				fx1 = std::max(fx1, col);
+				fy0 = std::min(fy0, row);
+				fy1 = std::max(fy1, row);
+				top = std::max(top, v[2]);
+			}
+		}
+		const float h[5] = { fx0, fy0, fx1, fy1, top };
+		mesh->houses.insert(mesh->houses.end(), h, h + 5);
+		house++;
+	}
+	// Test aid: with "vr_dump_town" in the data folder, the paintings are saved
+	// to vr_town_dump.bin (header, per house x0 y0 w h ax ay, palette, atlas).
+	{
+		const std::string flag = paths::PrefPath() + "vr_dump_town";
+		if (FILE *f = std::fopen(flag.c_str(), "rb")) {
+			std::fclose(f);
+			const std::string path = paths::PrefPath() + "vr_town_dump.bin";
+			if (FILE *o = std::fopen(path.c_str(), "wb")) {
+				const int32_t head[4] = { 0x31545644, static_cast<int32_t>(pics.size()), mesh->atlasW, mesh->atlasH };
+				std::fwrite(head, sizeof(head), 1, o);
+				for (const Pic &pic : pics) {
+					const int32_t r[6] = { pic.x0, pic.y0, pic.w, pic.h, pic.ax, pic.ay };
+					std::fwrite(r, sizeof(r), 1, o);
+				}
+				for (const SDL_Color &c : logical_palette) {
+					const uint8_t rgb[3] = { c.r, c.g, c.b };
+					std::fwrite(rgb, 3, 1, o);
+				}
+				std::fwrite(mesh->atlas.data(), 1, mesh->atlas.size(), o);
+				std::fwrite(owner.data(), 1, owner.size(), o);
+				const int32_t counts[2] = { static_cast<int32_t>(mesh->vertices.size()), static_cast<int32_t>(mesh->indices.size()) };
+				std::fwrite(counts, sizeof(counts), 1, o);
+				std::fwrite(mesh->vertices.data(), sizeof(float), mesh->vertices.size(), o);
+				std::fwrite(mesh->indices.data(), sizeof(uint32_t), mesh->indices.size(), o);
+				std::fclose(o);
+			}
+		}
+	}
+	// The buildings' top surface over the map: the board's rim walls rise to it
+	// where they cut through a building.
+	{
+		constexpr int R = questvr::TownMesh::topRes;
+		mesh->topN = N * R;
+		mesh->top.assign(static_cast<size_t>(mesh->topN) * mesh->topN, 0);
+		for (const TownModel &model : kTownModels) {
+			for (int i = 0; i < model.count; i++) {
+				const auto &v = model.tris[i].v;
+				// Sample the triangle at about half a sample apart (vertical walls too).
+				float extent = 0;
+				for (int a = 0; a < 3; a++) {
+					const int b = (a + 1) % 3;
+					extent = std::max(extent, std::max(std::fabs(v[a][0] - v[b][0]), std::fabs(v[a][1] - v[b][1])));
+				}
+				const int steps = std::max(1, static_cast<int>(std::ceil(extent * R * 2.0F)));
+				for (int si = 0; si <= steps; si++) {
+					for (int sj = 0; sj <= steps - si; sj++) {
+						const float a = static_cast<float>(si) / steps, b = static_cast<float>(sj) / steps, c = 1.0F - a - b;
+						const float X = a * v[0][0] + b * v[1][0] + c * v[2][0];
+						const float Y = a * v[0][1] + b * v[1][1] + c * v[2][1];
+						const float H = a * v[0][2] + b * v[1][2] + c * v[2][2];
+						const int ix = static_cast<int>(X * R), iy = static_cast<int>(Y * R);
+						if (ix < 0 || iy < 0 || ix >= mesh->topN || iy >= mesh->topN)
+							continue;
+						uint16_t &dst = mesh->top[static_cast<size_t>(iy) * mesh->topN + ix];
+						dst = std::max<uint16_t>(dst, static_cast<uint16_t>(std::clamp(H + 0.5F, 0.0F, 65535.0F)));
+					}
+				}
+			}
+		}
+	}
+	Log("Quest VR: town models built in {} ms (atlas {}x{})", SDL_GetTicks() - buildStart, mesh->atlasW, mesh->atlasH);
+	cachedMesh = mesh;
+	cachedOwner = owner;
+	questvr::SetTownModel(std::move(mesh), std::move(owner));
+}
+#endif
+
 /**
  * @brief Start rendering of screen, town variation
  * @param out Buffer to render to
@@ -1164,10 +1869,54 @@ void DrawView(const Surface &out, Point startPosition)
 #endif
 	Displacement offset = {};
 	CalcFirstTilePosition(startPosition, offset);
+#ifdef DEVILUTIONX_QUEST_VR
+	const bool diorama = questvr::DioramaActive();
+	if (diorama) {
+		questvr::BeginDioramaView(gnScreenWidth, gnViewportHeight);
+		if (leveltype == DTYPE_TOWN) {
+			if (!TownMeshBuilt) {
+				BuildTownMesh();
+				TownMeshBuilt = true;
+			}
+		} else {
+			TownMeshBuilt = false;
+		}
+		UpdateDungeonKit();
+		// Areas outside the dungeon are never drawn: start from black, not from
+		// last frame's menus.
+		const Surface view = out.subregionY(0, gnViewportHeight);
+		for (int y = 0; y < view.h(); y++)
+			std::memset(view.at(0, y), 0, view.w());
+	}
+#endif
 	DrawGame(out, startPosition, offset);
-	if (AutomapActive) {
+	bool mapOnScreen = AutomapActive;
+#ifdef DEVILUTIONX_QUEST_VR
+	// Diorama: the automap has a floating panel of its own instead of the board.
+	if (diorama) {
+		static std::optional<OwnedSurface> mapPicture;
+		if (AutomapActive) {
+			if (!mapPicture || mapPicture->w() != gnScreenWidth || mapPicture->h() != static_cast<int>(gnViewportHeight))
+				mapPicture.emplace(static_cast<int>(gnScreenWidth), static_cast<int>(gnViewportHeight));
+			for (int y = 0; y < mapPicture->h(); y++)
+				std::memset(mapPicture->at(0, y), questvr::DioramaKeyIndex, mapPicture->w());
+			DrawAutomap(*mapPicture);
+		}
+		questvr::SetDioramaMap(AutomapActive ? &*mapPicture : nullptr);
+		mapOnScreen = false;
+	}
+#endif
+	if (mapOnScreen) {
 		DrawAutomap(out.subregionY(0, gnViewportHeight));
 	}
+#ifdef DEVILUTIONX_QUEST_VR
+	if (diorama) {
+		// Labels that belong to places on the map are printed on the board.
+		DrawItemNameLabels(out);
+		DrawFloatingNumbers(out, startPosition, offset);
+		questvr::CaptureBoard(out.subregionY(0, gnViewportHeight), system_palette.data(), leveltype == DTYPE_TOWN);
+	}
+#endif
 #ifdef _DEBUG
 	bool debugGridTextNeeded = IsDebugGridTextNeeded();
 	if (debugGridTextNeeded || DebugGrid) {
@@ -1231,9 +1980,15 @@ void DrawView(const Surface &out, Point startPosition)
 		}
 	}
 #endif
-	DrawItemNameLabels(out);
+#ifdef DEVILUTIONX_QUEST_VR
+	if (!diorama)
+#endif
+		DrawItemNameLabels(out);
 	DrawMonsterHealthBar(out);
-	DrawFloatingNumbers(out, startPosition, offset);
+#ifdef DEVILUTIONX_QUEST_VR
+	if (!diorama)
+#endif
+		DrawFloatingNumbers(out, startPosition, offset);
 
 	if (stextflag != TalkID::None && !qtextflag)
 		DrawSText(out);
@@ -1287,8 +2042,44 @@ void DrawView(const Surface &out, Point startPosition)
 	doom_draw(out);
 	DrawInfoBox(out);
 	control_update_life_mana(); // Update life/mana totals before rendering any portion of the flask.
+#ifdef DEVILUTIONX_QUEST_VR
+	// The flask tops rise into the rows where the open windows end: they go on a
+	// strip of their own, for the main panel's floating copy.
+	questvr::MainStrip mainStrip;
+	std::vector<uint8_t> underStrip;
+	if (diorama) {
+		mainStrip.y = GetMainPanel().position.y - questvr::MainStrip::rows;
+		mainStrip.w = out.w();
+		mainStrip.pixels.resize(static_cast<size_t>(mainStrip.w) * questvr::MainStrip::rows);
+		underStrip.resize(mainStrip.pixels.size());
+		for (int y = 0; y < questvr::MainStrip::rows; y++) {
+			std::memcpy(&underStrip[static_cast<size_t>(y) * mainStrip.w], out.at(0, mainStrip.y + y), mainStrip.w);
+			std::memset(out.at(0, mainStrip.y + y), questvr::DioramaKeyIndex, mainStrip.w);
+		}
+	}
+#endif
 	DrawLifeFlaskUpper(out);
 	DrawManaFlaskUpper(out);
+#ifdef DEVILUTIONX_QUEST_VR
+	if (diorama) {
+		for (int y = 0; y < questvr::MainStrip::rows; y++) {
+			std::memcpy(&mainStrip.pixels[static_cast<size_t>(y) * mainStrip.w], out.at(0, mainStrip.y + y), mainStrip.w);
+			std::memcpy(out.at(0, mainStrip.y + y), &underStrip[static_cast<size_t>(y) * mainStrip.w], mainStrip.w);
+		}
+		const Rectangle &mp = GetMainPanel();
+		// Include the flask tops and icons that rise above the panel.
+		const questvr::PanelRect mainRect { mp.position.x, mainStrip.y, mp.size.width, mp.size.height + questvr::MainStrip::rows };
+		// Windows float on their own; the sheet carries the rest. Text and menus
+		// that cross the whole screen keep it in one piece.
+		const bool whole = stextflag != TalkID::None || qtextflag || spselflag || HelpFlag || ChatLogFlag || IsDiabloMsgAvailable() || MyPlayerIsDead || PauseMode != 0 || gmenu_is_active() || talkflag;
+		auto window = [&](const Rectangle &r, bool open) {
+			return open && !whole ? questvr::PanelRect { r.position.x, r.position.y, r.size.width, std::min(r.size.height, static_cast<int>(gnViewportHeight) - r.position.y) } : questvr::PanelRect {};
+		};
+		const questvr::PanelRect left = window(GetLeftPanel(), IsLeftPanelOpen()), right = window(GetRightPanel(), IsRightPanelOpen());
+		const int sheetX0 = left.w > 0 ? left.x + left.w : 0, sheetX1 = right.w > 0 ? right.x : static_cast<int>(gnScreenWidth);
+		questvr::SetDioramaPanels(mainRect, { sheetX0, 0, std::max(0, sheetX1 - sheetX0), static_cast<int>(gnViewportHeight) }, left, right, std::move(mainStrip));
+	}
+#endif
 }
 
 /**
@@ -1716,7 +2507,14 @@ void DrawAndBlit()
 	if (*sgOptions.Gameplay.showManaValues)
 		DrawFlaskValues(out, { mainPanel.position.x + mainPanel.size.width - 138, mainPanel.position.y + 28 }, MyPlayer->_pMana >> 6, MyPlayer->_pMaxMana >> 6);
 
-	DrawCursor(out);
+#ifdef DEVILUTIONX_QUEST_VR
+	// Diorama: the hand is the only cursor. Pointing at the board it lies on the
+	// board; pointing at a panel it is drawn on that panel.
+	if (questvr::DioramaActive() && DrawBoardCursor(out))
+		; // drawn on the board
+	else
+#endif
+		DrawCursor(out);
 
 	DrawFPS(out);
 

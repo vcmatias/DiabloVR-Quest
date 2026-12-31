@@ -23,6 +23,12 @@
 #include <3ds.h>
 #endif
 
+#ifdef DEVILUTIONX_QUEST_VR
+#include <chrono>
+#include <thread>
+#include "platform/android/quest_vr.h"
+#endif
+
 namespace devilution {
 
 int refreshDelay;
@@ -218,6 +224,21 @@ void RenderPresent()
 		return;
 
 	SDL_Surface *surface = GetOutputSurface();
+
+#ifdef DEVILUTIONX_QUEST_VR
+	questvr::SubmitFrame(surface, renderer);
+	if (questvr::IsActive()) {
+		// The headset shows the frame; pace the game loop at ~72 fps.
+		static auto nextFrame = std::chrono::steady_clock::now();
+		const auto now = std::chrono::steady_clock::now();
+		nextFrame += std::chrono::microseconds(13889);
+		if (nextFrame < now)
+			nextFrame = now;
+		else
+			std::this_thread::sleep_until(nextFrame);
+		return;
+	}
+#endif
 
 	if (!gbActive) {
 		LimitFrameRate();
